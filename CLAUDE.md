@@ -1,6 +1,6 @@
 # Working on AllSet Launcher
 
-README.md says what it does and how to test and release it.
+README.md is the installation manual that players get: short and precise. CONTRIBUTING.md says what the launcher does and how to test and release it.
 
 - Lean, quick, robust, and maintenance-free for the people that use it. No new files to ship, no dependencies beyond what Bazzite and Linux Mint bring along.
 - It follows the system's theme. No WoW visuals. Buttons are only at the bottom right, in the checkbox's place.
