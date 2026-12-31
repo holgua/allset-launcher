@@ -19,6 +19,8 @@ jobs:
   test:
     if: ${{ !inputs.stable }}
     uses: ./.github/workflows/test.yml
+    with:
+      systems: '["mint22", "mint27"]' # Bazzite takes 9 minutes here, so it is tested before the push. See CLAUDE.md.
   release:
     needs: test
     if: ${{ !cancelled() && !github.event.repository.private && (needs.test.result == 'success' || inputs.stable) }}
