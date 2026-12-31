@@ -3,6 +3,7 @@
 tests/run.sh runs every situation in a container of its own. Usage there: drive.py <situation>
 """
 import ctypes
+import faulthandler
 import http.server
 import io
 import json
@@ -801,6 +802,8 @@ def main(name):
                 return True
             if callable(waiting) and not waiting():
                 if time.time() > until:
+                    faulthandler.dump_traceback()  # what each thread is doing, and what runs
+                    subprocess.run(["ps", "-eo", "pid,stat,etimes,args"], stdout=sys.stderr)
                     finish(f"stuck at “{app.head.get_text()} / {app.text.get_text()}”, line {steps.gi_frame.f_lineno}")
                 return True
             waiting = next(steps)

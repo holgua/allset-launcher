@@ -5,6 +5,7 @@
 # OUT=<folder> keeps the pictures, which only Mint makes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+[[ ! -d .git ]] || git config core.hooksPath .githooks # check.py looks at every push
 
 declare -A images=([bazzite]=ghcr.io/ublue-os/bazzite:stable [mint22]=linuxmintd/mint22.3-amd64 [mint27]=linuxmintd/mint27-amd64)
 systems=(bazzite mint22 mint27)

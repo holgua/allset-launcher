@@ -56,6 +56,9 @@ The icon is the thumbs up of AllSet. `icon.py` cuts it to size and writes it int
 `tests/run.sh` plays 37 situations in the real window, on Bazzite, Mint 22.3 and Mint 27, each in a container. Needs Docker and about 25 GB.
 `tests/run.sh mint27 password` plays one. The situations are in `tests/drive.py`.
 
+`check.py` stops a push that contains anything private, or anything that isn't part of AllSet Launcher. Switch it on in a new copy with
+`git config core.hooksPath .githooks`.
+
 Releases make themselves: merging a change to `allset-launcher` publishes the next alpha once the tests pass. To make one stable, run the workflow "Release" with its name.
 
 Left for later: other launchers than Lutris, installing WoW, taking care of Proton and the graphics driver.
