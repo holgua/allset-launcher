@@ -1,0 +1,2019 @@
+#!/usr/bin/env python3
+"""AllSet Launcher: signs in to Battle.net, keeps WoW Forever's addons up to date and starts the game.
+
+One file, for Linux. It needs only what Bazzite and Linux Mint bring along: Python, GTK 3 and Lutris with Battle.net in it.
+"""
+import base64
+import contextlib
+import ctypes
+import datetime
+import errno
+import glob
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+
+VERSION = "dev"  # a release puts its own in here: 12-alpha, or 12 for a stable one
+OWN_REPO = os.environ.get("ALLSET_LAUNCHER_REPO", "holgua/allset-launcher")  # where its own new versions come from
+API = os.environ.get("ALLSET_LAUNCHER_API", "https://api.github.com")
+WEB = os.environ.get("ALLSET_LAUNCHER_WEB", "https://github.com")
+REACH = os.environ.get("ALLSET_LAUNCHER_REACH", "battle.net:443")
+APP_ID = "io.github.allset_launcher"
+
+# Name, what it does, GitHub repository. "@branch" takes the source as it is, for a project without current releases.
+# No repository: there is no download yet, and the last text says so. "alpha": the user can choose between stable and alpha versions.
+ADDONS = [
+    ("Auctionator", "Quicker buying and selling", None, "Only on CurseForge"),
+    ("aux-forever", "Alternative to Auctionator", None, "Soon"),
+    ("Questie", "Quests on the map", "Questie/Questie"),
+    ("Pawn", "Which item is better", "VgerMods/Pawn"),
+    ("AllSet", "Who in your group isn’t ready", "holgua/wow-forever-addon-allset", "alpha"),
+    ("MacroManager", "More room for macros", "grumpyaddons/MacroManager"),
+    ("Details!", "Damage, healing and threat meter", "Tercioo/Details-Damage-Meter@master"),
+    ("Mailwright", "A better mailbox", "VampiresInc/Mailwright"),
+    ("Upgrade Scout", "Finds upgrades at the auction house", "dibenkobit/upgrade-scout"),
+]
+
+HOME = os.path.expanduser("~")
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or HOME + "/.local/share", "allset-launcher")
+CONFIG = os.environ.get("XDG_CONFIG_HOME") or HOME + "/.config"
+PROGRAM = os.path.join(DATA, "allset-launcher")
+MENU = os.path.join(os.path.dirname(DATA), "applications", "allset-launcher.desktop")
+
+
+# ---------- Settings ----------
+
+class Settings(dict):
+    """The checkbox, WoW's folder and the installed addons. A damaged file counts as an empty one."""
+    path = os.path.join(CONFIG, "allset-launcher.json")
+    lock = threading.Lock()
+
+    def __init__(self):
+        super().__init__(auto=False, wow="", addons={})
+        try:
+            with open(self.path) as file:
+                saved = json.load(file)
+            self.update({key: saved[key] for key in self if type(saved.get(key)) is type(self[key])})
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def save(self):
+        with self.lock:
+            os.makedirs(CONFIG, exist_ok=True)
+            with open(self.path + ".new", "w") as file:
+                json.dump(self, file, indent=1)
+            os.replace(self.path + ".new", self.path)
+
+
+# ---------- Downloads ----------
+
+class Problem(Exception):
+    """Why an addon isn't updated, in the user's words. A soft one doesn't keep WoW from starting."""
+    def __init__(self, text, soft=False):
+        super().__init__(text)
+        self.soft = soft
+
+
+def explain(error):
+    if isinstance(error, Problem):
+        return error
+    if isinstance(error, urllib.error.HTTPError):
+        return Problem("Its author no longer offers it.", soft=True) if error.code in (404, 410) else Problem("GitHub doesn’t answer.")
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return Problem("The drive is full.")
+    if isinstance(error, PermissionError):
+        return Problem("WoW’s folder can’t be written to.")
+    if isinstance(error, (zipfile.BadZipFile, EOFError)):
+        return Problem("The download was damaged.")
+    if isinstance(error, (ValueError, KeyError, TypeError)):
+        return Problem("GitHub sent something unexpected.")
+    if isinstance(error, urllib.error.URLError):
+        return Problem("GitHub can’t be reached.")
+    return Problem("The download broke off.")
+
+
+def fetch(url, progress=None):
+    """Downloads into memory. 20 seconds without any data count as broken off."""
+    request = urllib.request.Request(url, headers={"User-Agent": "allset-launcher"})
+    with urllib.request.urlopen(request, timeout=20) as answer:
+        size, data = int(answer.headers.get("Content-Length") or 0), bytearray()
+        while block := answer.read(65536):
+            data += block
+            if progress and size:
+                progress(len(data) / size, size)
+        if len(data) < size:
+            raise ConnectionError("broken off")
+        return bytes(data)
+
+
+def get_json(url):
+    return json.loads(fetch(url))
+
+
+def is_forever(interface):
+    return 16000 <= int(interface) < 17000  # WoW Forever is 1.60, which addons write as 16001
+
+
+def is_extra(name):
+    """True for a zip that isn't the addon as players need it."""
+    return bool(re.search(r"nolib|[-_]tests?[-_.]", name, re.I))
+
+
+def pick_asset(release):
+    """The address of the release's zip for WoW Forever, or None. release.json, where there is one, says which it is."""
+    assets = {asset["name"]: asset["browser_download_url"] for asset in release["assets"]}
+    if "release.json" in assets:
+        for entry in get_json(assets["release.json"])["releases"]:
+            fits = any(m.get("flavor") == "forever" or is_forever(m.get("interface") or 0) for m in entry["metadata"])
+            if fits and not entry.get("nolib") and not is_extra(entry["filename"]) and entry["filename"] in assets:
+                return assets[entry["filename"]]
+        return None
+    zips = [name for name in assets if name.endswith(".zip") and not is_extra(name)]
+    others = re.compile(r"[-_.](classic|bcc|tbc|wrath|cata|mists|mainline|retail|vanilla)\b", re.I)
+    zips.sort(key=lambda name: ("forever" not in name.lower(), bool(others.search(name))))
+    return assets[zips[0]] if zips else None
+
+
+def newest(repo, kind=""):
+    """The newest version: what tells it from others, what to show, and its address.
+
+    kind: "stable" never takes a prerelease, "alpha" takes the newest of all, and without one a prerelease is only the last resort."""
+    repo, _, branch = repo.partition("@")
+    if branch:
+        commit = get_json(f"{API}/repos/{repo}/commits/{branch}")
+        return commit["sha"], commit["commit"]["committer"]["date"][:10], f"{WEB}/{repo}/archive/{commit['sha']}.zip"
+    count = 100 if kind else 10  # many alphas can come after the last stable version
+    releases = [r for r in get_json(f"{API}/repos/{repo}/releases?per_page={count}") if not r["draft"] and not (kind == "stable" and r["prerelease"])]
+    if kind == "alpha":
+        releases.sort(key=lambda r: r["published_at"], reverse=True)
+    else:
+        releases.sort(key=lambda r: r["prerelease"])
+    for release in releases:
+        if address := pick_asset(release):
+            tag = release["tag_name"]
+            return tag, re.sub(r"^\D*(?=\d)|\+.*", "", tag), address
+    raise Problem("It has no version for WoW Forever.", soft=True)
+
+
+# ---------- Addons ----------
+
+def interfaces(folder):
+    """The WoW versions that an addon folder says it's made for."""
+    found = set()
+    for toc in glob.glob(glob.escape(folder) + "/*.toc"):
+        with open(toc, encoding="utf-8", errors="replace") as file:
+            for line in re.findall(r"^\s*##\s*Interface[^:]*:(.*)$", file.read(), re.M):
+                found.update(int(number) for number in re.findall(r"\d+", line))
+    return found
+
+
+def toc_field(folder, pattern):
+    """What an installed addon says about itself in its .toc files, or an empty text."""
+    for toc in sorted(glob.glob(glob.escape(folder) + "/*.toc")):
+        with open(toc, encoding="utf-8", errors="replace") as file:
+            if found := re.search(r"^\s*##\s*" + pattern, file.read(), re.M):
+                return found[1].strip()
+    return ""
+
+
+def toc_version(folder):
+    return toc_field(folder, r"Version:[^\d\n@]*(\d[^\s|]*)")
+
+
+def is_own_copy(path):
+    """True for a folder that someone works on. It's never replaced or deleted."""
+    return os.path.islink(path) or os.path.exists(path + "/.git")
+
+
+def wow_version(wow):
+    """The installed WoW Forever as an addon would write it, such as 16001. 0 if unknown."""
+    try:
+        with open(os.path.join(wow, "..", ".build.info"), encoding="utf-8") as file:
+            versions = re.findall(r"\|(1)\.(\d\d)\.(\d+)\.\d+\|", file.read())
+    except OSError:
+        return 0
+    return max((int(a) * 10000 + int(b) * 100 + int(c) for a, b, c in versions if is_forever(int(a) * 10000 + int(b) * 100)), default=0)
+
+
+def unpack(data, work, name, from_source):
+    """Unpacks a download into new/ and returns the addon folders in it."""
+    new = os.path.join(work, "new")
+    with open(os.path.join(work, "download.zip"), "wb") as file:
+        file.write(data)
+    with zipfile.ZipFile(file.name) as archive:
+        archive.extractall(new)  # leaves out absolute paths and ".."
+    if from_source:  # one folder with the project in it, and its plugins inside
+        (source,) = os.listdir(new)
+        main = os.path.join(new, name.strip("!"))
+        os.rename(os.path.join(new, source), main)
+        for plugin in glob.glob(glob.escape(main) + "/plugins/*/"):
+            os.rename(plugin, os.path.join(new, os.path.basename(plugin.rstrip("/"))))
+    folders = [folder for folder in sorted(os.listdir(new)) if glob.glob(glob.escape(os.path.join(new, folder)) + "/*.toc")]
+    if not folders:
+        raise zipfile.BadZipFile("no addon in it")
+    return folders
+
+
+def swap(addons, work, new_folders, old_folders):
+    """Puts the new folders in place of the old ones. If anything goes wrong, the old ones come back."""
+    old, new = os.path.join(work, "old"), os.path.join(work, "new")
+    os.makedirs(old, exist_ok=True)
+    for folder in new_folders:
+        if is_own_copy(os.path.join(addons, folder)):
+            raise Problem("Its folder is your own working copy, so it stays as it is.", soft=True)
+    try:
+        for folder in dict.fromkeys([*old_folders, *new_folders]):
+            if os.path.isdir(os.path.join(addons, folder)):
+                os.rename(os.path.join(addons, folder), os.path.join(old, folder))
+        for folder in new_folders:
+            os.rename(os.path.join(new, folder), os.path.join(addons, folder))
+    except OSError:
+        restore(addons, work)
+        raise
+
+
+def restore(addons, work):
+    """Undoes a swap that didn't finish, also one that a power cut stopped."""
+    old = os.path.join(work, "old")
+    for folder in os.listdir(old) if os.path.isdir(old) else []:
+        shutil.rmtree(os.path.join(addons, folder), ignore_errors=True)
+        os.rename(os.path.join(old, folder), os.path.join(addons, folder))
+
+
+class Addon:
+    def __init__(self, name, about, repo, extra=""):
+        self.name, self.about, self.repo, self.extra = name, about, repo, extra
+        self.main = re.sub(r"[ !]", "", name)  # its folder
+        self.state, self.part, self.why = "first", 0.0, ""  # first, ok, new, wait, load, bad, soft, unchecked (WoW runs)
+        self.size, self.coming = 0, ""  # of the download, in bytes, and its version
+
+
+class Addons:
+    def __init__(self, settings):
+        self.settings = settings
+        self.all = [Addon(*entry) for entry in ADDONS]
+        self.running = 0
+        self.lock = threading.Lock()
+
+    def chosen(self):
+        return [addon for addon in self.all if addon.name in self.settings["addons"]]
+
+    def failed(self):
+        return [addon for addon in self.chosen() if addon.state == "bad"]
+
+    def folder(self):
+        path = os.path.join(self.settings["wow"], "Interface", "AddOns")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def installed(self, addon):
+        """The version in WoW's folder, "?" if the addon doesn't tell, or None if it isn't there."""
+        path = os.path.join(self.settings["wow"], "Interface", "AddOns", addon.main)
+        return (toc_version(path) or "?") if self.settings["wow"] and glob.glob(glob.escape(path) + "/*.toc") else None
+
+    def others(self, version):
+        """Name, version and whether it's for an older WoW, of the addons that AllSet Launcher doesn't update. Parts of an addon that WoW loads later don't count."""
+        folder = os.path.join(self.settings["wow"], "Interface", "AddOns")
+        mine = {name for entry in list(self.settings["addons"].values()) for name in entry.get("folders", [])}
+        parts = tuple(addon.main for addon in self.chosen())  # such as QuestieDB, also before the first update tells what belongs to Questie
+        found = []
+        for toc in glob.glob(glob.escape(folder) + "/*/*.toc") if self.settings["wow"] else []:
+            path = os.path.dirname(toc)
+            name = os.path.basename(path)
+            if name not in mine and not name.startswith(parts) and not toc_field(path, r"LoadOnDemand:\s*(1)"):
+                mine.add(name)
+                title = re.sub(r"\|T.*?\|t|\|c[0-9a-fA-F]{8}|\|r", "", toc_field(path, r"Title:(.*)")).strip()  # without WoW's colours and pictures
+                found.append((title or name, toc_version(path), self.is_old(name, version)))
+        return sorted(found, key=lambda one: one[0].lower())
+
+    def adopt(self):
+        """Takes over the addons of the list that are installed already."""
+        for addon in self.all:
+            if addon.repo and addon.name not in self.settings["addons"] and (shown := self.installed(addon)):
+                entry = self.settings["addons"][addon.name] = {"shown": shown.strip("?"), "folders": [addon.main]}
+                if addon.extra == "alpha" and "alpha" in shown.lower():
+                    entry["alpha"] = True
+        self.settings.save()
+
+    def recover(self):
+        for work in glob.glob(glob.escape(os.path.join(self.settings["wow"], "Interface")) + "/.allset-launcher-*"):
+            if not os.path.exists(work + "/done"):
+                restore(self.folder(), work)
+            shutil.rmtree(work, ignore_errors=True)
+
+    def update(self, addons, done=lambda: None):
+        """Updates in the background, two at a time. Calls done after each, while it still counts as running."""
+        with self.lock:
+            addons = [addon for addon in addons if addon.repo and addon.state not in ("wait", "load")]
+            self.running += len(addons)
+        for addon in addons:
+            addon.state, addon.part, addon.why, addon.size, addon.coming = "wait", 0.0, "", 0, ""
+
+        def work():
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(lambda addon: self.update_one(addon, done), addons))
+        threading.Thread(target=work, daemon=True).start()
+
+    def update_one(self, addon, done):
+        try:
+            for _ in range(2):
+                kind = self.kind(addon)
+                state = self.bring_up_to_date(addon)
+                if kind == self.kind(addon):  # not switched between stable and alpha meanwhile
+                    break
+            addon.state = state
+        except Exception as error:  # noqa: BLE001  one addon must never stop the others or the start
+            problem = explain(error)
+            addon.why = str(problem)
+            addon.state = "soft" if problem.soft else "bad"
+        finally:
+            done()
+            with self.lock:
+                self.running -= 1
+
+    def kind(self, addon):
+        return ("alpha" if self.settings["addons"].get(addon.name, {}).get("alpha") else "stable") if addon.extra == "alpha" else ""
+
+    def bring_up_to_date(self, addon):
+        folder, entry = self.folder(), self.settings["addons"].get(addon.name)
+        if entry is None:  # taken off the list meanwhile
+            return "ok"
+        addon.state = "load"
+        version, shown, address = newest(addon.repo, self.kind(addon))
+        there = entry.get("folders") and all(os.path.isdir(os.path.join(folder, f)) for f in entry["folders"])
+        if entry.get("version") == version and there:
+            return "ok"
+        if is_own_copy(os.path.join(folder, addon.main)):
+            raise Problem("Its folder is your own working copy, so it stays as it is.", soft=True)
+
+        def progress(part, size):
+            addon.part, addon.size = part, size
+        addon.coming = shown
+        data = fetch(address, progress)
+        work = tempfile.mkdtemp(prefix=".allset-launcher-", dir=os.path.dirname(folder))
+        try:
+            folders = unpack(data, work, addon.name, "@" in addon.repo)
+            swap(folder, work, folders, entry.get("folders", []))
+            open(work + "/done", "w").close()
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        entry.update(version=version, shown=shown, folders=folders)
+        self.settings.save()
+        return "new"
+
+    def remove(self, addon):
+        entry = self.settings["addons"].pop(addon.name, {})
+        for folder in entry.get("folders", []):
+            path = os.path.join(self.folder(), folder)
+            if not is_own_copy(path):
+                shutil.rmtree(path, ignore_errors=True)
+        self.settings.save()
+
+    def is_old(self, folder, version):
+        """True if WoW was updated, but the addon in this folder not yet."""
+        made_for = {number for number in interfaces(os.path.join(self.folder(), folder)) if is_forever(number)} if version else set()
+        return bool(made_for) and max(made_for) < version
+
+
+# ---------- Battle.net and WoW ----------
+
+def find_exe(name):
+    """The process number of a Windows program, or 0."""
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(path, "rb") as file:
+                first = file.read().split(b"\0")[0].decode(errors="replace")
+        except OSError:
+            continue
+        if re.split(r"[/\\]", first)[-1].lower() == name.lower():
+            return int(path.split("/")[2])
+    return 0
+
+
+def environment(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as file:
+            return dict(entry.split("=", 1) for entry in file.read().decode(errors="replace").split("\0") if "=" in entry)
+    except OSError:
+        return {}
+
+
+def lutris_battlenet():
+    """Battle.net's number in Lutris and the folder of its Windows drive, or None."""
+    data, config = os.path.join(os.path.dirname(DATA), "lutris"), os.path.join(CONFIG, "lutris")
+    try:
+        with sqlite3.connect(f"file:{data}/pga.db?mode=ro", uri=True, timeout=5) as database:
+            games = database.execute("SELECT id, directory, configpath FROM games WHERE installed = 1 ORDER BY lastplayed DESC").fetchall()
+    except sqlite3.Error:
+        return None
+    for number, directory, name in games:
+        for path in (f"{config}/games/{name}.yml", f"{data}/games/{name}.yml"):
+            try:
+                with open(path) as file:
+                    text = file.read()
+            except OSError:
+                continue
+            if not re.search(r"^\s+exe:.*Battle\.net( Launcher)?\.exe", text, re.M):
+                break
+            prefix = re.search(r"^\s+prefix:\s*['\"]?(.*?)['\"]?\s*$", text, re.M)
+            return number, prefix[1] if prefix else directory
+    return None
+
+
+def wow_folder(path):
+    """The _forever_ folder in or at a path, or an empty text."""
+    for folder in (path, os.path.join(path, "_forever_"), os.path.join(path, "World of Warcraft", "_forever_")):
+        if os.path.basename(folder.rstrip("/")) == "_forever_" and glob.glob(glob.escape(folder) + "/[Ww]ow*.exe"):
+            return folder.rstrip("/")
+    return ""
+
+
+def started(pid):
+    """When a process started, in seconds since 1970."""
+    try:
+        return os.stat(f"/proc/{pid}").st_mtime
+    except OSError:
+        return time.time()
+
+
+def signed_in(prefix, pid):
+    """Battle.net writes it to its log. The log's name holds the start in UTC, which tells it from the logs of earlier starts."""
+    since = datetime.datetime.fromtimestamp(started(pid) - 10, datetime.timezone.utc).strftime("%Y%m%dT%H%M%S")
+    for log in glob.glob(glob.escape(prefix) + "/drive_c/users/*/AppData/Local/Battle.net/Logs/battle.net-*.log"):
+        if os.path.basename(log)[11:26] >= since:
+            with open(log, "rb") as file:
+                if b"Logged into Battle.net successfully" in file.read():
+                    return True
+    return False
+
+
+def agent_progress(prefix):
+    """How far Battle.net's updater is, from 0 to 1. None if it isn't updating anything. It writes that to its log all the time."""
+    logs = glob.glob(glob.escape(prefix) + "/drive_c/ProgramData/Battle.net/Agent/Agent.*/Logs/Agent-*.log")
+    if not logs:
+        return None
+    log = max(logs, key=os.path.basename)
+    try:
+        if time.time() - os.path.getmtime(log) > 15:
+            return None
+        with open(log, "rb") as file:
+            file.seek(max(0, os.path.getsize(log) - 65536))
+            values = re.findall(rb'"progress"\s*:\s*([\d.]+)', file.read())
+        part = float(values[-1]) if values else 1
+    except (OSError, ValueError):
+        return None
+    return part if 0 < part < 1 else None
+
+
+def umu_run():
+    """The program that starts Windows programs with Proton. Lutris brings its own if the system has none."""
+    places = [os.path.join(os.path.dirname(DATA), "lutris/runtime/umu"), "/usr/share/umu", "/usr/local/share/umu", "/opt/umu"]
+    return shutil.which("umu-run") or next((p for d in places for p in (d + "/umu-run", d + "/umu_run.py") if os.path.exists(p)), None)
+
+
+def spawn(command, **env):
+    """Starts a program that lives on without AllSet Launcher."""
+    return subprocess.Popen(command, env={**os.environ, **env}, start_new_session=True, cwd=HOME,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def ask_for_wow(pid):
+    """Tells the running Battle.net to start the game. It ignores that until it has signed in."""
+    env, command = environment(pid), None
+    program = os.path.join(env.get("WINEPREFIX", ""), "drive_c/Program Files (x86)/Battle.net/Battle.net.exe")
+    if "PROTONPATH" in env:
+        keep = {key: env[key] for key in ("WINEPREFIX", "PROTONPATH", "GAMEID", "UMU_FOLDERS_PATH") if key in env}
+        command, env = umu_run(), {**keep, "PROTON_VERB": "runinprefix"}
+    elif "WINEPREFIX" in env:
+        command = env.get("WINE") or env.get("WINELOADER") or shutil.which("wine")
+    if command:
+        spawn([command, program, "--exec=launch WoWF"], **env)
+
+
+def reachable():
+    host, port = REACH.rsplit(":", 1)
+    try:
+        socket.create_connection((host, int(port)), 3).close()
+        return True
+    except OSError:
+        return False
+
+
+# ---------- The start ----------
+
+class Start:
+    """Goes from opening Battle.net to WoW, in a thread of its own. The window only reads what it says here."""
+    USUAL = (20, 25, 5)  # seconds per step, for the bars
+
+    def __init__(self, settings, addons, windows):
+        self.settings, self.addons, self.windows = settings, addons, windows
+        self.armed = settings["auto"]  # WoW starts as soon as it can
+        self.paused = False  # by a click, although it was going to start WoW
+        self.stay = False  # keep the launcher open when WoW runs
+        self.shown = False  # the user asked to see Battle.net
+        self.asking = 0.0  # since when Battle.net is asked to start WoW
+        self.check = True  # look for new addon versions, too
+        self.run, self.mine = 0, threading.local()  # mine: which run a thread belongs to
+        self.first()
+
+    def say(self, head, text="", step=0, part=None, kind="go", buttons=()):
+        """kind: go, warn, bad, find (asks for the folder), ready, game (WoW runs), own (updates itself)"""
+        if getattr(self.mine, "run", self.run) == self.run:  # not from a thread that a click has replaced
+            self.now, self.signed = (head, text, step, part, kind, tuple(buttons)), False
+
+    def current(self):
+        """What the window shows. The end is worked out anew each time, so that a click counts at once and not at the thread's next look."""
+        if not self.signed:
+            head, text, *rest = self.now
+            return head, text.replace("{next}", "WoW starts" if self.armed else "WoW waits for you"), *rest
+        if self.addons.running:
+            return "Updating addons", ("WoW starts" if self.armed else "WoW waits for you") + " afterwards", 2, None, "go", ("go",)
+        if self.armed:
+            return "Starting WoW", "Usually under a minute", 2, self.creep(time.time() - (self.asking or time.time()), 40), "go", ()
+        if bad := self.addons.failed():
+            head = f"{len(bad)} addon{' isn’t' if len(bad) == 1 else 's aren’t'} updated"
+            return head, f"{bad[0].why} You can start WoW anyway", 2, None, "ready", ("retry", "go")
+        return "Ready", "Battle.net is signed in", 2, None, "ready", ("go",)
+
+    def first(self):
+        """What to say until the thread has had its first look."""
+        pid = find_exe("Battle.net.exe")
+        with contextlib.suppress(OSError):  # the thread runs into it again, and says so
+            if there := self.find_wow():
+                self.addons.adopt()
+            if not there and not find_exe("Wow.exe"):
+                return self.say("Where is WoW Forever?", "Choose its folder “_forever_”", kind="find", buttons=["find"])
+        if find_exe("Wow.exe"):
+            self.stay = True
+            for addon in self.addons.all:
+                addon.state = "unchecked"
+            self.say("WoW is running", "After changing addons, type /reload in the game", kind="game")
+        elif not pid:
+            self.say("Opening Battle.net", "Usually under a minute")
+        elif signed_in(environment(pid).get("WINEPREFIX", ""), pid):
+            if self.check:
+                self.say("Updating addons", "{next} afterwards", 2, buttons=["go"])
+            else:
+                self.signed = True
+        else:
+            self.say("Signing in", "Usually under a minute", 1, buttons=["go"])
+
+    def find_wow(self):
+        """WoW's folder: the known one, or the one beside Battle.net. False if it isn't there."""
+        if self.settings["wow"] and wow_folder(self.settings["wow"]):
+            return True
+        entry = lutris_battlenet()
+        guess = entry and next(filter(None, (wow_folder(f"{entry[1]}/drive_c/{p}") for p in ("Program Files (x86)", "Program Files"))), "")
+        if guess:
+            self.settings["wow"] = guess
+            self.settings.save()
+        return bool(guess)
+
+    def begin(self, check=True):
+        self.run += 1
+        self.shown, self.check, self.asking = False, check, 0.0
+        self.first()
+        threading.Thread(target=self.guard, args=(self.run,), daemon=True).start()
+
+    def guard(self, run):
+        self.mine.run = run
+        try:
+            self.go(run)
+            if self.now[4] == "game" and run == self.run:  # and the window stays open
+                while find_exe("Wow.exe"):
+                    if not self.wait(run, 2):
+                        return
+                self.say("WoW was closed", kind="ready", buttons=["over"])
+        except Exception as error:  # noqa: BLE001  the window has to say something in any case
+            print("allset-launcher:", repr(error), file=sys.stderr)
+            self.fail("Something unexpected happened")
+
+    def fail(self, text, step=0, show=False):
+        if self.mine.run == self.run:
+            self.armed = False
+        self.say(text, "Try again, or look in Battle.net" if show else "", step, 1, "bad", (["show"] if show else []) + ["again"])
+
+    def go(self, run):
+        if self.now[4] == "game":
+            return None
+        entry = lutris_battlenet()
+        if not self.find_wow():
+            return self.say("Where is WoW Forever?", "Choose its folder “_forever_”", kind="find", buttons=["find"])
+        self.addons.recover()
+        self.addons.adopt()
+        if self.check:
+            self.addons.update(self.addons.chosen(), self.addons_done)
+
+        pid = find_exe("Battle.net.exe")
+        own = not pid  # AllSet Launcher opens it, so it may hide it too
+        if own:
+            if not entry or not shutil.which("lutris"):
+                return self.fail("Battle.net isn’t in Lutris" if shutil.which("lutris") else "Lutris isn’t installed")
+            offline = False
+            while not reachable():
+                offline = True
+                self.say("Can’t reach Battle.net", "Tries again by itself", kind="warn", buttons=["now"])
+                if not self.wait(run, 5):
+                    return None
+            if offline:
+                self.back_online()
+            self.windows.hide()
+            spawn(["lutris", f"lutris:rungameid/{entry[0]}"], LUTRIS_SKIP_INIT="1")
+        self.follow(run, entry[1] if entry else environment(pid).get("WINEPREFIX", ""), own)
+
+    def back_online(self):
+        """The addons couldn't be updated either."""
+        if failed := self.addons.failed():
+            self.armed = self.armed or self.settings["auto"] and not self.paused
+            self.addons.update(failed, self.addons_done)
+
+    def addons_done(self):
+        if self.addons.failed():
+            self.armed = False  # say so, and let the user decide
+
+    def wait(self, run, seconds=0.5):
+        end = time.time() + seconds
+        self.hurry = False
+        while time.time() < end and run == self.run and not self.hurry:
+            time.sleep(0.1)
+        return run == self.run
+
+    def follow(self, run, prefix, own):
+        begin = seen = checked = time.time()
+        there, tries, asked, signed, online = False, 0, 0.0, False, True
+        updated = 0.0  # when Battle.net last said that it updates WoW
+        brought_up = False  # for the password, not because the user clicked "Show it"
+        while run == self.run:
+            now = time.time()
+            if find_exe("Wow.exe"):
+                return self.say("WoW is running", "After changing addons, type /reload in the game", 2, 1, "game")
+            pid = find_exe("Battle.net.exe")
+            if pid:
+                there, seen = True, now
+                prefix = environment(pid).get("WINEPREFIX", "").rstrip("/") or prefix
+            if not signed and now - begin > 10 and (now - checked > 5 or self.hurry):
+                before, online, checked = online, reachable(), now
+                if online and not before:
+                    self.back_online()
+            signed = bool(pid) and (signed or signed_in(prefix, pid))
+
+            if not signed and not online:
+                self.say("Can’t reach Battle.net", "Tries again by itself", int(there), kind="warn", buttons=["now"])
+            elif not pid:
+                if there and not find_exe("Battle.net Launcher.exe"):
+                    if now - seen > 10:  # it closes for a moment when it updates itself
+                        return self.fail("Battle.net was closed")
+                elif now - (seen if there else begin) > 20 and find_exe("Battle.net Launcher.exe"):
+                    self.say("Updating Battle.net", "Usually under a minute", part=self.creep(now - begin, 80), buttons=["show", "go"])
+                elif now - (seen if there else begin) > 120:
+                    return self.fail("Battle.net didn’t open")
+                else:
+                    self.say("Opening Battle.net", "Usually under a minute", part=self.creep(now - begin, 20), buttons=["go"])
+            elif not signed:
+                age = now - started(pid)
+                if self.windows.login and age > 15:
+                    if not self.shown:
+                        self.shown = brought_up = True
+                        self.windows.show()
+                    self.say("Battle.net needs your password", "Enter it in the Battle.net window", 1, 0.5, "warn", ["front"])
+                elif age > 60:
+                    self.say("Battle.net is taking long", "You can wait or restart it", 1, 0.9, "warn", ["show", "restart"])
+                else:
+                    self.say("Signing in", "Usually under a minute", 1, self.creep(age, 25), buttons=["go"])
+            else:
+                if brought_up:
+                    self.shown = brought_up = False
+                    if own:
+                        self.windows.hide()
+                part = agent_progress(prefix)
+                if part is not None:
+                    tries, asked, self.asking, updated = 0, 0.0, 0.0, now
+                    self.say("WoW is being updated", f"{part:.0%}, then {{next}}".replace("%", " %"), 2, part * 0.9, buttons=["go"])
+                elif now - updated > 3:  # it pauses between two parts of an update
+                    self.signed = self.signed or run == self.run
+                    if self.addons.running or not self.armed:
+                        tries, self.asking = 0, 0.0
+                    elif now - asked > 10 * tries:  # up to three times, in case Battle.net isn't ready yet
+                        if tries == 3:
+                            return self.fail("WoW didn’t open", 2, show=True)
+                        tries, asked, self.asking = tries + 1, now, self.asking or now
+                        ask_for_wow(pid)
+            self.wait(run)
+        return None
+
+    def creep(self, seconds, usual):
+        return min(0.95, seconds / usual)
+
+    def restart(self):
+        """Ends a Battle.net that hangs, then starts over."""
+        self.run += 1
+        self.say("Restarting Battle.net", "Usually under a minute")
+        threading.Thread(target=self.end_battlenet, daemon=True).start()
+
+    def end_battlenet(self):
+        for name in ("Battle.net.exe", "Battle.net Launcher.exe"):
+            for _ in range(20):
+                if not (pid := find_exe(name)):
+                    break
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    break
+                time.sleep(0.05)
+        self.begin()
+
+
+# ---------- Its own installation and update ----------
+
+def install():
+    os.makedirs(DATA, exist_ok=True)
+    os.makedirs(os.path.dirname(MENU), exist_ok=True)
+    if os.path.abspath(__file__) != PROGRAM:
+        shutil.copyfile(__file__, PROGRAM + ".new")
+        os.chmod(PROGRAM + ".new", 0o755)
+        os.replace(PROGRAM + ".new", PROGRAM)
+    try:  # its name depends on the language
+        desktop = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        desktop = ""
+    on_desktop = os.path.isdir(desktop) and not os.path.samefile(desktop, HOME)  # the home folder stands for "no desktop"
+    for size, code in sorted(ICON.items()):
+        folder = os.path.join(os.path.dirname(DATA), f"icons/hicolor/{size}x{size}/apps")
+        os.makedirs(folder, exist_ok=True)
+        picture = os.path.join(folder, "allset-launcher.png")
+        with open(picture, "wb") as file:
+            file.write(base64.b64decode(code))
+    os.utime(os.path.join(os.path.dirname(DATA), "icons/hicolor"))  # tells the desktop to look again
+    with open(MENU, "w") as file:  # the picture by its path, not its name: KDE looks names up in a list from before the installation
+        file.write("[Desktop Entry]\nType=Application\nName=AllSet Launcher\nComment=Starts WoW Forever and keeps its addons up to date\n"
+                   f'Exec=python3 "{PROGRAM}"\nIcon={picture}\nTerminal=false\nCategories=Game;\n')
+    if on_desktop:
+        icon = os.path.join(desktop, "allset-launcher.desktop")
+        shutil.copyfile(MENU, icon)
+        os.chmod(icon, 0o755)  # otherwise KDE and Mint ask whether to trust it
+    print("AllSet Launcher is installed. It’s in the app menu, under Games" + ", and on the desktop." * on_desktop + "." * (not on_desktop))
+
+
+def undo_broken_update():
+    """A new version leaves a mark until it has run for a while or was closed. A mark from last time means that it crashed: back to the old one."""
+    mark = PROGRAM + ".trying"
+    if not os.path.exists(mark):
+        return
+    with open(mark) as file:
+        count = file.read()
+    if count and os.path.exists(PROGRAM + ".old"):
+        os.replace(PROGRAM + ".old", PROGRAM)
+        with open(PROGRAM + ".skip", "w") as file:
+            file.write(VERSION)
+        os.remove(mark)
+        os.execv(sys.executable, [sys.executable, PROGRAM])
+    with open(mark, "w") as file:
+        file.write("1")
+
+
+def this_version_works():
+    if os.path.exists(PROGRAM + ".trying"):
+        os.remove(PROGRAM + ".trying")
+
+
+def newer_version():
+    """The address of a newer AllSet Launcher, or None. Whatever goes wrong here must not keep anyone from playing.
+
+    An alpha takes the newest alpha, a stable version the newest stable one. A copy from the repository ("dev") stays as it is."""
+    mine = re.match(r"\d+", VERSION)
+    if not mine or os.path.abspath(__file__) != PROGRAM or not os.access(PROGRAM, os.W_OK):
+        return None
+    try:
+        if VERSION.endswith("-alpha"):
+            with urllib.request.urlopen(f"{WEB}/{OWN_REPO}/releases.atom", timeout=3) as answer:
+                tags = re.findall(r"/releases/tag/((\d+)-alpha)\"", answer.read().decode())
+        else:  # GitHub leads to it, however many alphas came after it
+            with urllib.request.urlopen(f"{WEB}/{OWN_REPO}/releases/latest", timeout=3) as answer:
+                tags = re.findall(r"/releases/tag/((\d+))$", answer.geturl())
+        tag, number = max(tags, key=lambda one: int(one[1]), default=("", 0))
+        skip = open(PROGRAM + ".skip").read() if os.path.exists(PROGRAM + ".skip") else ""
+        if int(number) > int(mine[0]) and tag != skip:
+            return f"{WEB}/{OWN_REPO}/releases/download/{tag}/allset-launcher"
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def update_itself(address, progress):
+    try:
+        code = fetch(address, progress)
+        with open(PROGRAM + ".new", "wb") as file:
+            file.write(code)
+        os.chmod(PROGRAM + ".new", 0o755)
+        if subprocess.run([sys.executable, PROGRAM + ".new", "--version"], capture_output=True, timeout=10).returncode:
+            return
+        shutil.copyfile(PROGRAM, PROGRAM + ".old")
+        open(PROGRAM + ".trying", "w").close()
+        os.replace(PROGRAM + ".new", PROGRAM)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return
+    os.execv(sys.executable, [sys.executable, PROGRAM])
+
+
+# ---------- The window ----------
+
+STYLE = b"""
+.head { font-weight: bold; font-size: 120%; } .soft { opacity: .75; }
+.good { color: mix(@success_color, @theme_fg_color, .4); } .warn { color: mix(@warning_color, @theme_fg_color, .4); }
+.bad { color: mix(@error_color, @theme_fg_color, .25); }
+.band { background: alpha(@theme_fg_color, .07); border-radius: 0; border: 0; box-shadow: none; padding: 6px 12px; }
+progressbar trough, progressbar progress { min-height: 5px; min-width: 1px; border: 0; margin: 0; }
+progressbar.thin trough, progressbar.thin progress { min-height: 3px; }
+progressbar progress { background: mix(@theme_selected_bg_color, @theme_fg_color, .25); } progressbar trough.empty progress { background: none; }
+progressbar.done progress { background: @success_color; } progressbar.warn progress { background: @warning_color; } progressbar.bad progress { background: @error_color; }
+"""
+# KDE's theme hardly marks the main button.
+BREEZE = b"""
+button.suggested-action { font-weight: bold; }
+button.suggested-action:not(:disabled) {
+    color: @theme_fg_color; background: mix(@theme_bg_color, @theme_selected_bg_color, .45); border-color: @theme_selected_bg_color; }
+"""
+
+KWIN = """
+const HIDE = %s, until = Date.now() + 600000;
+function battlenet(w) {
+    const name = String(w.resourceClass).toLowerCase();
+    return name.includes("battle.net") || name.startsWith("steam_app") && /^(blizzard )?battle\\.net/i.test(w.caption);
+}
+function apply(w) {
+    if (!w || !battlenet(w) || HIDE && Date.now() > until) return;
+    if (/login/i.test(w.caption)) callDBus("%s", "/Windows", "%s.Windows", "Login");
+    w.skipTaskbar = HIDE === true;
+    if (HIDE !== null) w.minimized = HIDE;
+    if (HIDE === false) workspace.activeWindow = w;
+}
+workspace.windowList().forEach(apply);
+if (HIDE) workspace.windowAdded.connect(w => { apply(w); w.captionChanged.connect(() => apply(w)); });
+"""
+
+
+class Windows:
+    """Hides Battle.net's window and brings it up: through KWin on KDE, through the X server on Mint. Elsewhere it stays visible."""
+
+    def __init__(self, glib, gio, gdk):
+        self.glib, self.gio = glib, gio
+        self.login = False  # Battle.net's sign-in window is there
+        self.hiding = False
+        self.script = ""  # the one that KWin runs for us
+        self.bus = self.screen = None
+        if "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", ""):
+            self.bus = gio.bus_get_sync(gio.BusType.SESSION)
+            node = gio.DBusNodeInfo.new_for_xml(f'<node><interface name="{APP_ID}.Windows"><method name="Login"/></interface></node>')
+            self.bus.register_object("/Windows", node.interfaces[0], self.on_login, None, None)
+        elif "X11" in type(gdk.Display.get_default()).__name__ and shutil.which("xprop"):
+            self.screen = gdk.Screen.get_default()
+
+    def hide(self):
+        self.login, self.hiding = False, True
+        self.glib.timeout_add(500 if self.screen else 0, self.apply, True)  # X tells nobody that a window opens, so keep looking
+
+    def show(self):
+        self.hiding = False
+        self.glib.idle_add(self.apply, False)
+
+    def release(self):
+        """Back to the taskbar, minimised, so that Battle.net can be found when AllSet Launcher is closed."""
+        if self.hiding:
+            self.apply(None)
+
+    def on_login(self, _bus, _sender, _path, _interface, _method, _values, call):
+        self.login = True
+        call.return_value(None)
+
+    def apply(self, hide):
+        if hide and not self.hiding:
+            return False
+        if self.bus:
+            self.kwin(hide)
+        elif self.screen:
+            self.x11(hide)
+        return hide and self.hiding and bool(self.screen)
+
+    def kwin(self, hide):
+        def call(path, interface, method, values=None):
+            return self.bus.call_sync("org.kde.KWin", path, interface, method, values, None, 0, 2000, None)
+        path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or DATA, "allset-launcher.js")  # stays, because KWin reads it a moment later
+        with open(path, "w") as file:
+            file.write(KWIN % ({True: "true", False: "false", None: "null"}[hide], APP_ID, APP_ID))
+        try:
+            call("/Scripting", "org.kde.kwin.Scripting", "unloadScript", self.glib.Variant("(s)", (self.script,)))
+            self.script = f"allset-launcher-{time.time()}"  # a new name, because KWin takes a moment to forget the old one
+            call("/Scripting", "org.kde.kwin.Scripting", "loadScript", self.glib.Variant("(ss)", (path, self.script)))
+            call("/Scripting", "org.kde.kwin.Scripting", "start")  # not by the script's number, because KWin can give one out twice
+        except self.glib.Error as error:
+            print("allset-launcher:", error, file=sys.stderr)
+
+    def x11(self, hide):
+        """The X server is asked directly. GTK can do this too, but crashes on Mint 27 when a window that isn't its own closes."""
+        def xprop(*words):
+            return subprocess.run(["xprop", *words], capture_output=True, text=True, timeout=5).stdout
+        x = ctypes.CDLL("libX11.so.6")
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        display = ctypes.c_void_p(x.XOpenDisplay(None))
+        ignore = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda *_: 0)  # such as for a window that just closed
+        x.XSetErrorHandler.restype = ctypes.c_void_p
+        before = x.XSetErrorHandler(ignore)
+        root = x.XDefaultRootWindow(display)
+
+        def tell(window, what, *values):
+            atoms = [x.XInternAtom(display, value.encode(), 0) if isinstance(value, str) else value for value in (what, *values)]
+            event = (ctypes.c_long * 24)(33, 0, 0, 0, window, atoms[0], 32, *atoms[1:])  # a client message
+            x.XSendEvent(display, ctypes.c_ulong(root), 0, ctypes.c_long(0x180000), event)
+        for number in re.findall(r"0x[0-9a-f]+", xprop("-root", "_NET_CLIENT_LIST")):
+            lines = xprop("-id", number, "WM_CLASS", "_NET_WM_NAME", "WM_STATE").lower()
+            name = re.search(r"wm_class.*= (.*)", lines)
+            title = re.search(r'net_wm_name.*= "(.*)"', lines)
+            if not name or "battle.net" not in name[1] and not ("steam_app" in name[1] and title and re.match(r"(blizzard )?battle\.net", title[1])):
+                continue
+            self.login = self.login or bool(title and "login" in title[1])
+            window = int(number, 16)
+            tell(window, "_NET_WM_STATE", int(bool(hide)), "_NET_WM_STATE_SKIP_TASKBAR", 0, 1)
+            if hide and "iconic" not in lines:
+                x.XIconifyWindow(display, ctypes.c_ulong(window), 0)
+            elif hide is False:
+                tell(window, "_NET_ACTIVE_WINDOW", 2, 0, 0)
+        x.XSync(display, 0)
+        x.XCloseDisplay(display)
+        x.XSetErrorHandler(ctypes.c_void_p(before))
+
+
+BUTTONS = {"go": "Start WoW now", "resume": "Resume auto-start", "show": "Show Battle.net", "hide": "Hide Battle.net", "front": "Show Battle.net",
+           "restart": "Restart it", "retry": "Try again", "again": "Try again", "now": "Try now", "over": "Start again", "find": "Choose folder…"}
+STATES = {"ok": ("object-select-symbolic", "Up to date", "soft"), "new": ("object-select-symbolic", "Updated", "good"),
+          "first": ("document-open-recent-symbolic", "Waiting", "soft"), "wait": ("document-open-recent-symbolic", "Waiting", "soft"), "load": ("", "", ""),
+          "bad": ("dialog-warning-symbolic", "Not updated", "warn"), "soft": ("dialog-warning-symbolic", "Not updated", "warn"),
+          "old": ("dialog-warning-symbolic", "Out of date", "warn"), "offline": ("", "Not checked", "soft"), "unchecked": ("", "Not checked", "soft"),
+          "check": ("document-open-recent-symbolic", "Checking", "soft")}
+
+
+def main():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango
+
+    def label(text="", *styles, **more):
+        made = Gtk.Label(label=text, xalign=0, **more)
+        for style in styles:
+            made.get_style_context().add_class(style)
+        return made
+
+    def box(vertical=False, *children, **more):
+        made = Gtk.Box(orientation=int(vertical), **more)
+        for child in children:
+            made.add(child)
+        return made
+
+    def style(widget, wanted, among):
+        for name in among:
+            (widget.get_style_context().add_class if name == wanted else widget.get_style_context().remove_class)(name)
+
+    def show(widget, visible):
+        if widget.get_visible() != visible:
+            widget.set_visible(visible)
+
+    class Row:
+        """One addon in the list. """
+
+        def __init__(self, app, addon):
+            self.app, self.addon = app, addon
+            self.version, self.text, self.icon = label("", "soft", ellipsize=Pango.EllipsizeMode.END), label(), Gtk.Image()
+            line = box(False, label(addon.name), self.version, spacing=8, margin=6, margin_start=12, margin_end=12)
+            line.pack_end(self.icon, False, False, 0)
+            line.pack_end(self.text, False, False, 0)
+            self.bar = Gtk.ProgressBar(no_show_all=True, valign=Gtk.Align.END, margin_start=12, margin_end=12)
+            self.bar.get_style_context().add_class("thin")
+            over = Gtk.Overlay()  # so that the list keeps its height
+            over.add(line)
+            over.add_overlay(self.bar)
+            over.set_overlay_pass_through(self.bar, True)
+            self.all = over
+
+        def paint(self, version, offline):
+            addon, entry = self.addon, self.app.settings["addons"].get(self.addon.name, {})
+            state = addon.state
+            if state == "ok" and not entry.get("version"):  # taken over, not compared with GitHub yet
+                state = "offline"
+            elif state == "load" and not addon.coming:
+                state = "check"
+            elif state in ("ok", "new", "unchecked") and any(self.app.addons.is_old(folder, version) for folder in entry.get("folders", [])[:1]):
+                state = "old"
+            icon, text, colour = STATES["offline" if offline and state == "bad" else state]
+            show(self.icon, bool(icon))
+            self.icon.set_from_icon_name(icon, Gtk.IconSize.MENU)
+            big = addon.size > 10e6
+            self.text.set_text(text or (f"{addon.part * addon.size / 1e6:.0f} of {addon.size / 1e6:.0f} MB" if big else f"{addon.part:.0%}".replace("%", " %")))
+            before, coming = entry.get("shown", ""), addon.coming if state == "load" else ""
+            self.version.set_text(f"{before} → {coming}" if before and coming and before != coming else before or coming)
+            style(self.text, colour, ("soft", "good", "warn", "bad"))
+            style(self.icon, colour, ("soft", "good", "warn", "bad"))
+            show(self.bar, state == "load")
+            self.bar.set_fraction(addon.part)
+            self.all.set_tooltip_text("WoW was updated, this addon not yet. The new version is installed once it’s out." if state == "old" else addon.why or None)
+
+    class App(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id=APP_ID)
+            self.window = None
+
+        def do_activate(self):
+            if self.window:  # a second click on the icon
+                self.window.present()
+                return
+            css = Gtk.CssProvider()
+            css.load_from_data(STYLE + BREEZE * Gtk.Settings.get_default().props.gtk_theme_name.startswith("Breeze"))
+            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.settings = Settings()
+            self.addons = Addons(self.settings)
+            self.windows = Windows(GLib, Gio, Gdk)
+            self.start = Start(self.settings, self.addons, self.windows)
+            self.rows, self.bars, self.most, self.version, self.painted, self.calm = {}, [], [0, 0, 0], 0, None, 0.0
+            self.held = 0.0  # since when a retry keeps its buttons, greyed out
+            self.last = ""  # the headline before
+            self.own_part = None
+            self.build()
+            self.pages.show_all()
+            self.paint()  # before the window appears, so that it isn't empty at first
+            self.window.show()
+            threading.Thread(target=self.own_update, daemon=True).start()
+            GLib.timeout_add(150, self.paint)
+
+        def own_update(self):
+            if not find_exe("Wow.exe") and (address := newer_version()):
+                self.own_part = 0.0
+                self.start.say("AllSet Launcher is updating", "Reopens in a moment", kind="own")
+                update_itself(address, lambda part, _: setattr(self, "own_part", part))
+                self.own_part = None
+            self.start.begin()
+
+        def build(self):
+            self.window = Gtk.ApplicationWindow(application=self, title="AllSet Launcher", icon_name="allset-launcher", resizable=False)
+            self.window.connect("delete-event", lambda *_: self.leave())
+            self.head, self.text = label("", "head"), label("", "soft")
+            self.steps, self.own = box(False, spacing=3), Gtk.ProgressBar(no_show_all=True)
+            for name, width in (("Battle.net", 150), ("Sign-in", 170), ("WoW", 80)):
+                bar, text = Gtk.ProgressBar(), label(name, "soft")
+                bar.set_size_request(width, -1)
+                self.steps.pack_start(box(True, bar, text, spacing=3), True, True, 0)
+                self.bars.append((bar, text, name))
+            self.arrow, self.summary, self.arrow2, self.summary2 = Gtk.Image(), label(), Gtk.Image(), label("", "soft")
+            self.fold, self.fold2 = Gtk.Button(relief=Gtk.ReliefStyle.NONE), Gtk.Button(relief=Gtk.ReliefStyle.NONE, no_show_all=True, margin_top=2)
+            for button, arrow, text in ((self.fold, self.arrow, self.summary), (self.fold2, self.arrow2, self.summary2)):
+                button.get_style_context().add_class("band")
+                line = box(False, arrow, text, spacing=8)
+                line.show_all()
+                button.add(line)
+            self.list, self.rest = box(True), Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=170, overlay_scrolling=False, no_show_all=True)
+            self.rest.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            self.rest_list = box(True, margin_top=3, margin_bottom=3)
+            self.rest_list.show()
+            self.rest.add(self.rest_list)
+            self.fold2.connect("clicked", lambda _: (show(self.rest, not self.rest.get_visible()), self.paint()))
+            self.others = self.others_from = None
+            self.choose = Gtk.Button(label="Choose addons…")
+            self.choose.connect("clicked", lambda _: self.open_choice())
+            self.auto, also = (Gtk.CheckButton(label="Auto-start WoW after updates", active=self.settings["auto"]) for _ in range(2))
+            self.auto.bind_property("active", also, "active", GObject.BindingFlags.BIDIRECTIONAL)
+            self.auto.connect("toggled", self.on_auto)
+            self.actions = box(False, spacing=6)  # the buttons take the checkbox's place
+            foot = box(False, self.choose, margin=12, spacing=12)
+            foot.pack_end(self.auto, False, False, 0)
+            foot.pack_end(self.actions, False, False, 0)
+            self.below = box(True, self.list)
+            self.fold.connect("clicked", lambda _: (show(self.below, not self.below.get_visible()), self.paint()))
+
+            self.choice = box(True)
+            self.waiting, self.apply = label("", "soft"), Gtk.Button(label="No changes")
+            self.apply.get_style_context().add_class("suggested-action")
+            self.apply.connect("clicked", lambda _: self.change(*self.picked()))
+            cancel = Gtk.Button(label="Cancel")
+            cancel.connect("clicked", lambda _: self.turn("main"))
+            line = box(False, also, margin=12, margin_bottom=0)
+            choice_foot = box(False, margin=12, spacing=6)
+            choice_foot.pack_end(self.apply, False, False, 0)
+            choice_foot.pack_end(cancel, False, False, 0)
+
+            self.pages = Gtk.Stack(vhomogeneous=False, width_request=430)
+            self.under, self.foot = box(True, self.fold, self.below, self.fold2, self.rest), foot
+            self.pages.add_named(box(True, box(True, box(True, self.head, self.text), self.own, self.steps, spacing=10, margin=12), self.under, foot), "main")
+            self.pages.add_named(box(True, box(True, label("Choose addons", "head"), self.waiting, margin=12), self.choice,
+                                     Gtk.Separator(margin_top=6), line, choice_foot), "choice")
+            self.window.add(self.pages)
+            self.guard = Gtk.GestureMultiPress(widget=self.pages, propagation_phase=Gtk.PropagationPhase.CAPTURE)
+            self.guard.connect("pressed", lambda guard, *_: guard.set_state(Gtk.EventSequenceState.CLAIMED if time.time() < self.calm
+                                                                            else Gtk.EventSequenceState.DENIED))
+
+        # What the user does
+
+        def turn(self, page):
+            self.pages.set_visible_child_name(page)
+            self.calm = time.time() + 0.5
+            self.paint()
+
+        def pause(self):
+            if self.start.current()[0] == "Starting WoW":  # too late to stop it, but AllSet Launcher stays open
+                self.start.stay = True
+            elif self.start.armed:
+                self.start.armed, self.start.paused = False, True
+
+        def on_auto(self, _):
+            """Counts for this start too, but choosing addons always makes it wait."""
+            self.settings["auto"] = self.auto.get_active()
+            self.settings.save()
+            if self.pages.get_visible_child_name() == "main":
+                self.start.armed, self.start.paused = self.settings["auto"], False
+            else:
+                self.start.paused = self.settings["auto"]
+            self.paint()
+
+        def on_button(self, name):
+            if time.time() < self.calm:
+                return
+            start, self.calm = self.start, time.time() + 0.5  # so that a double click doesn't hit what comes next
+            if name in ("go", "resume", "over"):
+                start.armed, start.paused, start.stay = True, False, False
+            if name == "front":
+                self.windows.show()
+            elif name in ("show", "hide"):
+                start.shown = name == "show"
+                (self.windows.show if start.shown else self.windows.hide)()
+            elif name == "restart":
+                self.most = [0, 0, 0]
+                start.restart()
+            elif name in ("again", "over"):
+                self.most, self.held = [0, 0, 0], time.time()
+                only_wow = start.now[2] == 2  # everything before it had worked
+                start.armed, start.paused = start.armed or only_wow or self.settings["auto"], False
+                start.begin(check=not only_wow)
+            elif name == "retry":
+                start.armed, start.paused, self.held = self.settings["auto"], False, time.time()
+                self.addons.update(self.addons.failed(), start.addons_done)
+            elif name == "now":
+                start.now, start.hurry = (start.now[0], "Trying again", *start.now[2:]), True
+            elif name == "find":
+                self.ask_for_folder()
+            self.paint()
+
+        def ask_for_folder(self):
+            dialog = Gtk.FileChooserNative(title="Where is WoW Forever? Choose its folder “_forever_”", action=Gtk.FileChooserAction.SELECT_FOLDER,
+                                           transient_for=self.window)
+            if dialog.run() == Gtk.ResponseType.ACCEPT:
+                if folder := wow_folder(dialog.get_filename() or ""):
+                    self.settings["wow"] = folder
+                    self.settings.save()
+                    self.start.begin()
+                else:
+                    self.start.say("Where is WoW Forever?", "Not in that folder. Look for “_forever_”", kind="find", buttons=["find"])
+
+        def open_choice(self):
+            self.pause()
+            for child in self.choice.get_children():
+                child.destroy()
+            self.checks, self.kinds, self.before = {}, {}, {addon.name for addon in self.addons.chosen()}
+            for addon in sorted(self.addons.all, key=lambda addon: not addon.repo):
+                name = box(False, label(addon.name, "" if addon.repo else "soft"), label((self.addons.installed(addon) or "").strip("?"), "soft"), spacing=8)
+                about = box(True, name, label(addon.about, "soft"), margin_start=4 if addon.repo else 29)
+                if addon.repo:
+                    check = self.checks[addon.name] = Gtk.CheckButton(active=addon.name in self.before)
+                    check.add(about)
+                    check.connect("toggled", lambda _: self.count())
+                    line = box(False, check, margin=5, margin_start=12, margin_end=12)
+                    if addon.extra == "alpha":
+                        pick = self.kinds[addon.name] = Gtk.ComboBoxText(valign=Gtk.Align.CENTER)
+                        pick.append_text("Stable")
+                        pick.append_text("Alpha")
+                        pick.set_active(int(self.is_alpha(addon.name)))
+                        pick.connect("changed", lambda _: self.count())
+                        check.bind_property("active", pick, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+                        line.pack_end(pick, False, False, 0)
+                    self.choice.add(line)
+                else:
+                    line = box(False, about, margin=5, margin_start=12, margin_end=12)
+                    line.pack_end(label(addon.extra, "soft"), False, False, 0)
+                    self.choice.add(line)
+            self.choice.show_all()
+            self.count()
+            self.turn("choice")
+
+        def picked(self):
+            """What to install, what to remove, and what to switch between stable and alpha, compared with when the list was opened."""
+            wanted = {name for name, check in self.checks.items() if check.get_active()}
+            alpha = {name: bool(pick.get_active()) for name, pick in self.kinds.items() if name in wanted}
+            switch = {name for name in alpha if name in self.before and alpha[name] != self.is_alpha(name)}
+            return wanted - self.before, self.before - wanted, switch, alpha
+
+        def is_alpha(self, name):
+            return bool(self.settings["addons"].get(name, {}).get("alpha"))
+
+        def count(self):
+            more, less, switch, _ = self.picked()
+            parts = [f"install {len(more)}"] * bool(more) + [f"switch {len(switch)}"] * bool(switch) + [f"remove {len(less)}"] * bool(less)
+            self.apply.set_label(", ".join(parts).capitalize() or "No changes")
+            self.apply.set_sensitive(bool(parts) and bool(self.settings["wow"]))
+
+        def change(self, more, less, switch=(), alpha=()):
+            for addon in self.addons.all:
+                if addon.name in less:
+                    self.addons.remove(addon)
+                elif addon.name in more:
+                    self.settings["addons"].setdefault(addon.name, {})
+                if addon.name in alpha and addon.name in self.settings["addons"]:
+                    self.settings["addons"][addon.name]["alpha"] = alpha[addon.name]
+            self.settings.save()
+            self.addons.update([addon for addon in self.addons.chosen() if addon.name in more or addon.name in switch], self.start.addons_done)
+            self.turn("main")
+
+        def leave(self):
+            self.start.run += 1
+            this_version_works()
+            self.windows.release()
+            self.quit()
+
+        # What the window shows
+
+        def paint(self):
+            head, text, step, part, kind, buttons = self.start.current()
+            if kind == "game" and not self.start.stay:
+                self.leave()
+                return False
+            if kind != "own" and time.time() - started(os.getpid()) > 10:
+                this_version_works()
+            self.head.set_text(head)
+            waits = self.settings["auto"] and not self.start.armed  # because of a click, or because an addon failed
+            if waits and kind == "go" and step < 2:
+                text = "WoW waits for you afterwards"
+            self.text.set_text(text)
+            style(self.head, kind, ("warn", "bad"))
+            go = "go" if kind == "ready" and not self.start.armed else "resume" if kind == "go" and self.start.paused else None
+            buttons = tuple(go if name == "go" else "hide" if name == "show" and self.start.shown else name for name in buttons if name != "go" or go)
+            starting = head == "Starting WoW"  # nothing left to choose, but the window keeps its height
+            hold = not buttons and not starting and (time.time() < self.held + 0.5 or self.held and self.start.addons.running and step == 2)
+            if hold:  # a retry can be over in a moment, and then the checkbox would only flash
+                buttons = self.painted
+            else:
+                self.held = 0.0 if time.time() > self.held + 0.5 else self.held
+            show(self.auto, not buttons and self.start.armed == self.settings["auto"])
+            self.actions.set_sensitive(not hold)
+            if self.painted != buttons:
+                if self.painted is not None:  # what is under the pointer changes, so a click may be meant for what was there
+                    self.calm = max(self.calm, time.time() + 0.5)
+                self.painted = buttons
+                focus = self.window.get_focus()
+                focus = focus and focus.get_parent() == self.actions
+                for child in self.actions.get_children():
+                    child.destroy()
+                for name in buttons:
+                    button = Gtk.Button(label=BUTTONS[name], visible=True)
+                    if name in ("go", "again", "find", "front", "over"):
+                        button.get_style_context().add_class("suggested-action")
+                    button.connect("clicked", lambda _, name=name: self.on_button(name))
+                    self.actions.add(button)
+                if focus and buttons:
+                    self.actions.get_children()[0].grab_focus()
+            show(self.own, kind == "own")
+            if kind == "own" and self.steps.get_visible():  # its bar has no text below, but the window keeps its height
+                self.own.set_margin_bottom(max(0, self.steps.get_allocated_height() - self.own.get_preferred_height()[0]))
+            self.own.set_fraction(self.own_part or 0)
+            show(self.steps, kind not in ("own", "find"))
+            show(self.under, kind != "find")
+            show(self.choose, kind != "find")
+            self.foot.set_opacity(0 if starting or kind == "own" else 1)
+            self.foot.set_sensitive(not starting and kind != "own")
+            if head != self.last and head == "WoW is being updated":  # its own progress, not that of "Starting WoW"
+                self.most[2] = 0
+            self.last = head
+            for number, (bar, caption, name) in enumerate(self.bars):
+                done = number < step or kind == "game"
+                if number > step:
+                    self.most[number] = 0
+                if number == step and part is not None:
+                    self.most[number] = max(self.most[number], part)  # a bar never goes back
+                bar.set_fraction(1 if done or kind == "bad" and number == step else self.most[number])
+                style(bar, "done" if done else kind if number == step else "", ("done", "warn", "bad"))
+                caption.set_text(name + " ✓" * done)
+            self.paint_addons(kind, buttons)
+            if self.pages.get_visible_child_name() == "choice":
+                self.waiting.set_text(head + ". WoW waits for you." * (kind != "game" and not starting))
+            return True
+
+        def paint_addons(self, kind, buttons):
+            chosen = self.addons.chosen()
+            for name in set(self.rows) - {addon.name for addon in chosen}:
+                self.rows.pop(name).all.destroy()
+            if not self.version or kind != "go":
+                self.version = wow_version(self.settings["wow"]) if self.settings["wow"] else 0
+            offline = kind == "warn" and buttons == ("now",)
+            for addon in chosen:
+                if addon.name not in self.rows:
+                    row = self.rows[addon.name] = Row(self, addon)
+                    self.list.add(row.all)
+                    row.all.show_all()
+                self.rows[addon.name].paint(self.version, offline)
+            busy, bad, new = (sum(a.state in states for a in chosen) for states in (("first", "wait", "load"), ("bad",), ("new",)))
+            count = f"{len(chosen)} addon{'s' * (len(chosen) != 1)}"
+            self.summary.set_text(f"{count}, not checked" if bad and offline else f"{len(chosen) - busy} of {count} done" if busy else
+                                  f"{count}, {bad} not updated" if bad else "No addons chosen" if not chosen else
+                                  f"{count}, " + (f"{new} updated" if new else "all fine"))
+            if chosen and not busy and not new and any(addon.state == "unchecked" for addon in chosen):
+                self.summary.set_text(f"{count}, not checked")
+            show(self.arrow, bool(chosen))  # nothing to fold
+            self.fold.set_sensitive(bool(chosen))
+            if self.others is None or not self.addons.running:
+                self.paint_others()
+            show(self.fold2, bool(self.others))
+            self.arrow2.set_from_icon_name("pan-down-symbolic" if self.rest.get_visible() else "pan-end-symbolic", Gtk.IconSize.MENU)
+            self.arrow.set_from_icon_name("pan-down-symbolic" if self.below.get_visible() else "pan-end-symbolic", Gtk.IconSize.MENU)
+
+        def paint_others(self):
+            """Reads the other addons again only when something changed."""
+            try:
+                now = self.version, sorted(self.settings["addons"]), os.path.getmtime(os.path.join(self.settings["wow"], "Interface", "AddOns"))
+                if now == self.others_from:
+                    return
+                others = self.addons.others(self.version)
+            except OSError:  # no WoW yet, or an addon is being replaced right now
+                return
+            self.others_from = now
+            if others != self.others:
+                self.others = others
+                for child in self.rest_list.get_children():
+                    child.destroy()
+                for name, version, old in others:
+                    line = box(False, label(name, "soft"), label(version, "soft"), spacing=8, margin=3, margin_start=12, margin_end=12)
+                    if old:
+                        sign = Gtk.Image.new_from_icon_name(STATES["old"][0], Gtk.IconSize.MENU)
+                        sign.get_style_context().add_class("warn")
+                        line.pack_end(sign, False, False, 0)
+                        line.pack_end(label(STATES["old"][1], "warn"), False, False, 0)
+                    self.rest_list.add(line)
+                self.rest_list.show_all()
+                old = sum(one[2] for one in others)
+                count = f"{len(others)} other{'s' * (len(others) != 1)}"
+                self.summary2.set_text(f"{count}, {old} out of date" if old else f"{count}, update {'it' if len(others) == 1 else 'them'} yourself")
+
+    GLib.set_prgname("allset-launcher")  # the name of the menu entry, so that the taskbar shows its icon
+    App().run()
+
+
+# ---------- The icon ----------
+
+# The thumbs up of the addon AllSet as PNG files, by size. icon.py writes this.
+ICON = {
+    16: """
+iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAADYUlEQVR42gXBS2xUVQCA4f+ce+5jbufVznSmnelQNBVKsLQwQUUIEh+wU1f43LhhqYkuXLp2o1FjqomJCZq4MbqC+FxYQ1SiaBqkNg1NgdLptJ1O
+5317X8fvE6n8tIvgYyHlC0JIW5pKGpaJYZrEEvKVIU65A36vx9SaPnIQxrEXDiC8LC31uuGkCp8alvGaci1lpixpOgo7ZWFISewoDlcLfPiEy8riFrXCKDJEaC0sO2+f1IEsGU6y+K1MmNpMKZEaT4pMIU0sDUxX
+kZlIM32yTGNhkeWVBtmnj9Ld80jlHa2loffbQVUJSwnlKGGnHEzTZuJYjn4vQASQPV1hHJ/lv+usxxbHThQZmUyyvrgtbl+rCTNpogylMF2ToZxLKpdg0Is4MDeKm08wd7qM/OBH/tzyKJ95gOeeP8fi7j18/S9r
+Kx2i7TbKdCVSGIgI3OEEU2fLlCYzVGYnKdxYwt5cJ1vJs73cwPv5V9TtOoe6DtNPDvPNLxHKztionEv5RIHywwUOHh/jqcpRiqR595OvaH+3wtkLxzlQTtL64irGbsT3f4WUCwHF6mFUoARzJZeRjEOpnMUaGNy6
++hOfz/9GZShk6tKzVB6/SDV3nTffadFpNPGtCKdUQmccxJmZI7ro71EczRCHPVYaioqbpOd7vP3WDGtDz1C718TZuk7Uvs/sXIH3v7xLvW9QmMkhFt47r6/cADed41y1SK92i6+vaWy6uFGHP5rDpFTIfr+HM2jg
+a6h1BWPjGYzqQ6jysObUuVOokWkSYw67d25ye3mV0HJw9pt0dYeWlcXrDZh0FZcuPshnV2r0A3BiH/HRS7PaTiX4YXWIZjekImts7ngIabPX75Mvprkv8pgiIt3aIO0Klu54VGbG6R2bQjx2cFKbccDdMEnSVWRt
+ge3tIYXDznaXKN5nbDxPq+MTdDucr+ZZ2BDEB0fZ6AvUf20Rv3LEJtiVImFEIid9bu76KFMzPFNm7tU5EtKg0fHpez6LXY0VGXrtn03dre9iBHau2PbiR0pqwFY/Eqt7AiflUrxwhAMvnkQVhik/WqERCFaW9tj3
+Na31pvB2+kJH0bxIjx4yB5r5gvJfnhhN2C3TlV56CCfn4rcHJLMu7kgCfxBwf7GODqOYQA+shHE53I/f+B+xZFmmGJzfRgAAAABJRU5ErkJggg==""",
+    24: """
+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""",
+    32: """
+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""",
+    48: """
+iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAADAFBMVEX2/M7Q/626/KKq/57/+nzm27r81W3azq+b+pqX8JWU55CI6Y8AAACn1o2C2Yd7zID7vFS/s57nm0PVs3WdwH1zxH6wpIyKp29uu3tptndk
+rnRjqHByqG9boG1fm29VmmvMmVHJiECkqGG4hUrAfTm3cDSnc0OnajSbkYaRhW9dlmpwh1yCdGuGb050aGRobUpTk2dPjmRPiWJHhmBJf15Xe1RDf11FeltCdlo/cldDalU9bFY5cFY5alQ5Z1EuZ1OZXjCRYT+O
+UyWGVDVyX1FmXF16Vj9oVEh9SSVxSTJzQyh0Ph9iSjpnQSxqOSRjOytSZUg1Y1A0YE8yXk9YTU5HVUYzV004WEdXRzlQREZWQTFZOSxCSDs8QEhIOjoxWUstV0svVEspVEcsUkgrT0gqUEUfUksuTUcpTUYrSkQn
+S0UnSEIoR0YmRkQkRkEnREIjQ0MiRD8jQj8hQD0iPj4iPkMgP0EgPT4gOz4ePj0eOzseOjwcOTtjNyFdNyhjMhxcMyJWNSZWLyhLNi1ILyhaLh1VLSBQLCJcJhVQKBxJLCVLKh9IJR07NzFBMzQ/LysyNz4xMTU4
+LS8zLTBDKCRAJx9CIx88Kik4JSM0KioxJigtJysfNz4dNzscNjwdNDocNDooMjYcMjkcMTkcMDkVODsaNDoYMjYaMTgZMDkZLzUYLjYVMDkYLDkXLTUXLDQZKjMXKjoXKjUkJDAXKDQWKjMVKDgWJjERKzYVKDQU
+KDIUJjMUJDJMIBdCIho+Ix8/Hhc9HB45IR40ISI1IB05HBo0FRYvISMsIygxHR8uGx4yGhksGBotEBIoISgjICcVIy8VHy0jGSAoGx4dHCcdFx8nFhomExgfFRsYFSEjDBYZDBYZAwsTIjEUITMTHzIUHzATHS8R
+IDARHjEQHi0IHzATHSwSGioQGy0QGSsPGSwPGCoPFygOFyoOFikNFicOFScNFSQNFCQLFCQMEycMFCMNESIKESICDSMHBhsAAAAOGCYOGCYOGCYOGCYOGCbiBiF7AAABAHRSTlP/////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////wAyZJbIzXI7
+DwAACPZJREFUeNo1VntQkvka/lTyOiGZloqUJKaYtaLmZVXCCypeUJFKzFRcSdNCjSXOOuD9Eql410iO4QzpyGjUWJmMdywVQalMvGWEbemc47R1rNjZHM9n5+wz8/vre57ne99nfvN7X+CvPezsbm9vbYJY12rf
+PN5Db68gv+fJkwGJRKLSbGxsbm/v7vygAuD5vru9BWJjc3NDuwbyHzzuFYkE9PQafsddiUjcr9Fo3r7f/OOP3e//E+xs/aDvQbs2+AQU9IraBVcuHQ467hh1V/RP0cDA4Ju3b9+/V6l29gTff/C1Wu1rrVY10Ct6
+8KC3u53JzLh0CHkQFZx8l07vffhw7a1GI+3v13wHBbt77u+0WqnkkaRbJBR2d3eLmMxc6qVjqIO4ksSMdBpD+ODhw4f9QqFUs/sXsLO9ufXutUoqFbOFYOUsASuvvf1qZibpjKUjKji6JOkMKUMgAj8J8+4MDr7d
+AXa3Nn9/J93js1isX5nM6/TrLCaVes7ff7+DUwGBm+zrR7omEAj+kfOraGBtbRcA41wHa5d0slk56RlXsnNzcnPT46kB7h6WOKeCmKGEoz5xGcycK+dpbFGvak0DCjbWtVKpRMhiZWFJ56jp6Vcyz3n7+mCsTg5F
+VhSM/WTj5RefkYEl5QrauwfW1kHBunZAMtDDptOpVM+Ac3Hx1HNebhhPzP5AYrHy2biLlZunt7enbxqd1d77WLMBbK+vv753r6fz+tWs9Ax3W08f3wDvo0cRbjb7q+1DlROrJ8wRGBdzKDYnlynolTzU7AkGe+51
+Xqelpqef88G4u3t4Y+BwWxszdGFQVfSw0tLMGmFlbeuXcyUzS3RHqAK23rwZ6GGwWalxVCoJ6+2OgGNcbKysoAY1nODxGOWkiTEUCnWxPRqfycxlsNkDwPqbwceP0/IEKV4kEtbPA3PU3AZuBTXTP144Prwwvhyr
+Z2JmDLW2dvmZeqWdnd8tBTRrg73dnWD0WF9vDMbN5QgUag4100MGIe3LAotXTwAG+gYmZua2CA9/ai6rWwWoBp+AV+361XRqPBilFcIGCjU1MdaPtDBE3owZVi7o6+mZ7Lc0N7c85uaVIhBJANC/m83My4z38/B0
+tzGztjIxMzXWP1aIQ+LKCGW3KgvGEkOq1RQ8meNgd4YmEAISkbD9N+bV+AAPjDvCxtQArMDAQC8kEuW00BQYWhJDCHVywEWGOodQnFCnU7MFgAi8Q8yrGX4+7ggE3NbMWB+sQU8vKoI4PBIT7GR4cgxmaGhIjEyo
+72u9ERuXTQeEbBY9PcXP090Nbg21gpoY6OsDeod5k8MoR0cLBxisxcKBENEwOtU2Pzn0U1xWNiAUsWgpafFecLiNNdjunv9+17BnTUhcQtQhZxTkgvJGZGHUaGvxhWdJiJRsFiARZqcFuB/xdLMyNwP99fQtXUvL
+g5ePWySHORsBaEhgR1Th8Iz6xerKaiI8lfErKGCcD0GfPHHEcv9hML+zIZXEagLxJOQ43nmfkdFBw6BTzrJCpZJPwbsGH/O6TAfEInZx0dBKHYEQ3XC2jqeMCA5sCS2BQA4dMDI6cAgNg81QDCHHwyuc8UkJuNiA
+bKC/p+YGcXiDExSx0jfVqIg5XkIcK4iAHHQGgUbjnSymg2EQSASnuW3lFRhTDvC6PxwXPpcYejIoGodzvFlNwLuGgR2E4V3R+JAQciiSE47jxIxWzUy2KcJcsq8Bv99Gocr7gpEOQRZIFGo0BE8pRa8inS5eJJ/C
+kymUKFyEUnmDW8rlJyXNnPDPuQboCDBkBZkXlRxFJgfCnqILQgMpQ45FrmGNZPIFXkcZMXKpurC8eWV+cbXIjkrPAf60hxyMdsWjnQ8dOHAQUhgWGBzTUBRU0HRrqpWXyOuTVZffVjVXLy/WJlOI6DNZlwEdDOLg
+uu8QmPk+wAgWWSpXKsOahjiyWV5rQzJvbraqYrEMYq8cDUtofFrkn5oO6OxhQfh9oD2IkxaFFyitFMrKNLd8dnp6dqpvdqmaK8fBDIe40y8XlYn+camAzhGFDD2FRp9ydXXFoyIrmlrlY2PLM+XDc7OzbVMN8yMV
+lUXc8MSyybP8UreAgBRAh3N0gtmHkENOkZOTcbjqirExQswzeXU5v76jrrFx7mal4in3aY2ibU5xwj8gjgb86QCmaR99MYxMTuBdCKoYaxkraVoYVhcV1yU01jXWlRbJl56Nriy+lHHt4mhZeYAumvi0cvRlMq80
+mdc4FcFRyFvGCqbH1CMRjTV9HRcvyoiLcmSgcqKUPxrln8cSAbqFqvIK7hz/dkNb33zbSMW4soRY0KKYWblQ0MpLrmlrbprhWKBmmhfnq2OzGGIJoFsC+fI5sEXZiwb+LS5XrSgpkTUplicTCQRCTFPT+HhVcUzp
+TD0/6QyjWyIFvulaqqrKp2bnZLW81jLKKGdmWa6eblHLFhRTbS8Xll/WriqbZPyOn8+nMdgSUPBVt8Stiqicm22cknE4NyvUK3KFTDYpX42NVS/XJNXULJ6NTTrt6eUfT8u/d0/6Dvj2VTdC5ITL2xp4o+URwysL
+6onaSUXb2dMG+qaHTU1MzKysbOBHvfxJWb/dFUulG8C3b7ovnCJO0YuWWjBOkC9Xq2PtjkBNoKbGBqa2tja2bqC9b0AKXdjV9Uj6Adj98lX3ani8omqhif91Ra2Q8W9PIlwQcISduTkUCsd4+/j6+PhiU1JobLH4
+kXYX2Pn85cu3V6PjIxOL3+Y7pmT8+vMYD2/w1fd0cbczh/un0bJov5DSaNkMBrurS7UDjl1Q8Z8XM+qJkYWVubrnHdlYLAnr7+uN9fX0QLiRsrLzaHmM/Px8dj6bLd7dG+wfP3/+/HFpormstqZ+SpqXRqPTaGkp
+cVg33wBP7zg6SBZ2i0F03RH3f/+xOvz78+dPHz/M1Scl5XR1Meh0BoPByqNTMed/wWJTQYEYjF+qen7/fv/O38sJ+JNP//rQf/9+Vxc7fw9sNuManZ6dRqLR8ztB+p7g+d/LyY/158un56p+qbjr/n1xZydb2Ak+
+V+AgZtAu0/PBMDUq6fP/rz//BWuXY3mlR1IqAAAAAElFTkSuQmCC""",
+    64: """
+iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAADAFBMVEX7/b7W/7PG/6u2+6D++IPn3r3+327X1J2m/Z2Z9Zei542Q65KJ34uP14Z/24h9zoP8wljIvKLoqk7AqWqewYB4xH61ppKXpGlvwnxrtnh6
+qm9msHRhp3FmnW5co25anGzdl0XMiD+jloe/kFLDeze0cDWrfEugbUCYiHl7kGFWlGhjil6EeXKNcVRzdlR1a2ZPlmhRkGVRiWRNimNNgmBHhGBHfV1DfFtEd1pCclg9dFc9b1ZBa1Y7alQ5aVExaFKhYjGRYD6X
+WiuKVS16ZktnXFuCVztrWEqLTSN4SzV+Tip7QyFiSThvSC1tPiRnPy1cbEo4YlFcUVJGUkA0Yk8zX04zW0wzWE1WSkZWQjpfOStUOzM6RURJPDxJQDM8QDUpXlEwWUwvWEkvVUwsVUgyUUYsUUoqUUYpTkUrTkcp
+S0YoTEQnSUYoR0UmR0MkRkAlRUUjQ0MtQDsjRD8hQj4iP0MhPz4pPUshOz8gPj4fPDwePD0eOjtpNx1iOCJbNCddMx9VNSlWMCJLNzBQMShaLR5QLCBRKh1YKBlKKyVKKB9NJhtGJyA/Oj5CNy8+MzY+Mi09LCs0
+NT0yMjU4LS8wKjJBKSNBJB86KCc3JSMzKSozJicrJi0fOT4dOToeNjwdNDsoMTYcNzsZOTscNTkaNDoYNDkcMjscMjgaMTkaMDYZMjYZLjkYMDUWMTgZLDUYLTYYLDkXLTQXKzUiJi4XKTQWKTkWJjEVKjIUKDMV
+JzMVJTUTJTFOIRJFIRg9Ih0+Hhs1IB83HhswIyQsHiA/GxQ0GxoxHB0uGRo1FxYsFhkxEBApISgmHiQgHiYWIy8lGiAnFxsdFyAnFBglERYgExkZEBgfDBQVBxIhBQoUIzMVIy8UITETIDIVICwTHTARITAQHi8U
+HSsUHCwQHS4RHSsSGioQGiwRGSwOHCwPGCsPFygOFyoPFiYOFikOFiYNFiYMFCgNFCQMFCMREx8MEyUMEScLECIDDyIABCEAAAAOGCYOGCYOGCYOGCYOGCbKi6EMAAABAHRSTlP/////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////wAyZJbIzXI7
+DwAAD1dJREFUeNpNl3sw22nbx3+OpY7VUkobFFWHRZ2l0qBxJg2ijrUhRSniQdabDCKOiWqoQ9AkVc222XaSjJkiZh3iTIiKIqqivB3v8KzOlO08bWc7+t7Z3fd9nivzyz+Z7+d33fd13bnuL/THX/Ht+Pvh4eGe
+MnZ3tre3FRv9/f3Kp5dXShQIhELhIHgGtjZ3dvf2Do++H3/7Wwj9JVeqD3/b29072DvY2VYoFL/2K6O3l/eMnfOEIxpSMgT8gaHNnZ2ddwDx4fD7t38DjoH64OC3g4NdZQJAvvHrn4DeZ88elebdvYEuD7tVLODx
+uMLNIYXi3TtA2Pvwfuv4/wDHv+0dHByA1PfBZ3cHyHv/en93N5v9U9aPJqEBF22Di7g8Duf5Rl+fYvPdu/fvt96+fXv8F+BYKT84UGq3t3d2tjf6BnsFSv0v3eySkhx83Akby4t2wWFP2KQCYl+fcEPxbnNza2hA
+NKTMAfrj2weQ+v7+/u729tDg0NCQsJfP4wl6e3/p/QXoCTk4/IlQdTu7GnQjITc3nyvo3dhQ/PpqQMgXvtp89w0Avu8d7B/sbiv1QiGfLxTwnj1id3N7un95VEIgEDLjftSMsLwYkERLvIPLxJewef0CIciDwxH+
+urn5/Q/o2+HB3t7+9tDQwOAgn9PTw+M9YrNLSaWE0mdswp07mTi/a2pIG2RYWE11CiIek1UK+Dwer7uIqAS8+wYdA8ABAAwMCvlcMqm0lF1aUlJSWlxILCm5k5mJQ3hfO2FnE14RRm2IhcMRN4tKH5WWPmYXlHb3
+9W1sKo4h0AFg+7cHBkSipz0kIiEvL4+QRygsJJSW3Mm4meHv4+6pGmCLrI2ijsS6+8AxeeCH0rzM3FJub9+vm4rvEOiAnX3F9uCASNBNZhPzcPjMzLt37+bnF97NwGCwPu6urqcpgUG16ArxjQuevpgMwL8dj81n
+c5/19m0qNqF/He7tKwBgcPBpN4lIzEJgMDczMjLv5uRkYry84N5usDOR9LJocVKt2NH0Ckjh5u2bCAS+iP3omaBPodj5MwPFxqBosP8puaA4PyPjqtdNLBaDzcDhvN3c3D1czU5EUKaoEjHz1jlTmLuXr89VX19s
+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""",
+    128: """
+iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAMAAAD04JH5AAADAFBMVEXt6bfC8pqw75ai6JD65ID0yWSs0obMxKSV44yM2oeE04N+zH97xXyOqm90v3dtuHTlrlG4rZPUmknQsmafvnttsHGlmIV/lWRlrm9jp2xf
+ompbm2drjmBWlGRUjWNQi2DEhz60eDmTh3m1j1WlazOec0eaYS+OYjuEd2tffFZNhl5LgVx2amN+c1BabUxqX1lHgFpGfFlFeFZCdlZCcVQ/cVM9bVE7aU86ZU44ZE02YUw2X0s0XUoyXEkxWkeNWCx/UziCUCl8
+SiZuXkReU09ySjNhTz10RCNoQi5qQCRoOx9dPy9hOyhgNx9aNSdKXEU1V0cwVkdUSUc8SjwuVkUuU0UuUERRQjVMQD9UNidKNy8/PjA2PjpEODg0NzIrUUQqTkIrTEQoTEEpSkIoSEEnSD8nRkAlRT8lRD8kRD4j
+Qj0jQD4iQD4hQDsiPjwhPDsgPT0fPTkfOzogOTwfODseOTkeNjkdOTccNzgcNjYcNTcbNDUaNDZcMRtZMyBVMB9QMCVRLh5ULRpNLCBMKh1NKBlEMCdIKyNJKB1EKCFGJhxFJBlBJBw9MTA1Ly85KygyKyw7KCI9
+Ix89IRwyJygzJCIuMTYdMjcbMjYbLzUtJyosIyYpKy8lIig/IRk8IBk3IB04HRgwHx80HRo0GxcwGxosICInHyQtGxsoHB4jHiQiHCMgGiEyGBYuGBgtFhQqGBgqFhUmGBomFRciFxscFx4pExMlExUiEhUcEhgf
+EBQaDhMaMjUZMTQZMDQYLzMZLTQYLTQZLjIYLDMWLTIYKzIXKjIYKjAWKzEXKTQWKTEWKS8VKjAVKC8WJzAVJjMUJi4VJC8TJDEUIy4TJS0SJC0SITAUISsTIi0TICsRISwRIC0RHi0THSkSHSsSGygRHS0RGisQ
+HSsPGyoPGikRGSUQGCcPGCkPFiUOGCgOFicNFSYXFR0NFCQNFCIMEiQMEiELEiIWEBgLESMLESALECIKEB8RERwGDh8VCxEAAAAOGCYOGCYOGCYOGCYOGCYUJtRkAAABAHRSTlP/////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////wAyZJbIzXI7
+DwAAM2xJREFUeNp9ewdQ0/m6dlzBhoBipROFgIBSpIlICBITSiK9d4ELsiyyqIAQSAIJJLRAKEIgkFBCDSWUBEZGGGYYRxhhB2XkjmsbdV3Lmevu58rs2fV7f/+w5zv33HO/NxBwF3ie93nrL/n/cb//i/39jz+/
+/vLhw4d3Hz68/Ye9fvv2hdqePXr06MGDBz88Qrb2AD1W7jXfunVrbmkFs9XV9fV19Lm2vrGx8eLF09dgP8Nf+/DLr1///ONf4X7H/fd//vH1l8+//O3dO/h49/otevz8M/rmzTb8s2ePfniA7NEPjwAbbH5+vvl6
+9ve35peWtylgNJbu3wcGT4DBc7DXz19jFD7++uu/csD9CzzYuw/vfnkHT2+fI9+fv3v95s2bZ9um9h8ZxuPevXvzLc03s7/NvlVUMLe8soRsZUn9FRR4uvkjAsc4/PzzB8w+fv3jfyHwdwz+l3e//A35/w6hv3nz
++t3rd2/fvPgf+Jjz98D9lubm3Mz07IKC5rb791cXigqXQIrlpbmlpTVMAEyBbQY/YQx++unr3/8dgT9/+eXDL1j0MXv77vmbt+/evEY0Xj57BODPsLj/hX4PiX8Xwd/MTEvPCSGXVXHLuTVteXkLS0vzS3PzS0sb
+G482N7HQYQx+BvsJ2aunr/78nwS+orT7gKRXu48UeP72DYrDS0i9F4D/4J/8R/gtLc23m2/mZqZd+fbUyQA+1cvLi0yNyclbAPD5hYWFNWDwaOPRxrNnGIfXz39GKvz09MnTjcdf/5XA13d/uY7g36DUf7NdAi9f
+vthE7q+tIAZqDhB7hN/cfD03NykpLe3waQqNbIm3tPTyisgpaJmbWypsKVxYWnu0tvbw0aO/NHj9/OnTp6+ebDzeePzq638n8HUb+cN29J++BOC3LyH94FldfFBxiz/85T8iAO5fBwLXksAOnqSYkyxPWgADckRe
+YUvLfEthQUELxmBj7dEjdRoA/JOnTzcw+0sD3D/jQ+DVBF68BFywFy+xZwjA2trKyoPFf8a/De6DXUtLSkpJ2nGIZIb3OmlmYUkmk+Pzwf3CnJycgsK1h/CLwEEdhCdggA1dAgrkxdf/R+DPDxj4220BXj4F1Keb
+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""",
+    256: """
+iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAMAAABrrFhUAAADAFBMVEX077jX8pu48pmp6pL76YX3z2fH0IPRyKmY5I2L24ei0YWD0YJ9yX1+vnl0wnlwunXqt1i9sZfcoUy/k1KbtHVtsXKqnYmKm2dmsHBkqG1h
+omtcnmhbmGZWlWRWj2NRjGDNj0G9fzuXi3yneUiucTWhZzKTZUOWXi54i11Ph19MhF1bfliIe295bGNyck5pXllJgFtGfFlFeFdCd1ZDc1Q/cVNTbE89bFE7aE86ZE03ZE02YUw3Xks0XUoyXUgxWkiMViuDVzqD
+Tyl6SiZnWUlbUE11SzRhTDxzRCRpQS5rPyNmOh9cQC9gOylfNh9aNSVNV0FRRkUxV0c+TkEuVkYuVEUuUEZRQjlJPj1UNilJODE+Rjc2PTxBNjU1OTIrUUQrT0IrTEQpTEEpSkIoSEEmSD8nRkAlRT8lQz8kRD0j
+Qj0jQD8iQDwhQDoiPT4hPTogPTwfPTkfOzohOjkfODweOTkeNjkdOTccNzccNjYcNTgbNDUaNTVaMh1WMB5TMSNSLRxOLyVOLB9MKRtFMChIKyJIKB1DKCFFJhxFJBlBJB1BIhk8MTA1Ly86KygzKyw7JSE9Ihwz
+Jyc0IyEtMDQdMTYbMjcbLzUuJyouJCUoKC0oIic/IBk8Hxk5IBw4HRkzHx0zHRs0GxgxGxksICItHR4oHyMtGhooGx0lHiQgHSQhGiEwGBUsFxcpFxgpFRYjGBslFhYlExYkEhQeGB4eFBkhEhUdERYfEBMbDxUb
+DhEaMjUZMTUYMjMZMDQaLjQXLjIZLTQYLDQZLDIWLDIXKjMXKjAWKjEXKTEWKTEVKjAUKC8WJy8VJjMVJS4UJjAUJTATIzETJS0TJC0VIywTIi4UICoTICwRIiwRIC0RHy0THSgSHSsSGigRHS4RGisQHSwPHCsP
+GyoPGikSGyYQGCgQGCUPGCgPFiYOGCgOFicNFSUZFh4NFCUNFCINEiIMEyQMEiELEiATEhsLESMLER8KECAYEhkJDx4XDBIAAAAOGCYOGCYOGCYOGCYOGCZ86udLAAABAHRSTlP/////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////wAyZJbIzXI7
+DwAAruBJREFUeNqc/QlQ0+feNgDT1qV1RXBfQTYVEVQUVwpEIAsEcWURREUtFReKU9dAQgIhBCEsVpaQQAQCEggJBgPjNtB2HNEZrbbq2OM26tSWr49zulDmtOd81+/+B/Wc53nf9/m+OxCRWuW67uu33svf6R//
+m/HnX//8179+/fX1a3z8iNdPr168ejt+ZB8vXrx49Zi+/eSd8ejJowcYN7+9eYtet2/T7x7cfnAL37jl+Oi72fdV31cXj58+fRzj8uWe3r53xp2+OxjcG/sNfe/Ove8wnt2jf+LZC8f44Ycff6QfEJ+//euf//zr
+z/8VNKf/BXhA//VXB3S8fnzNwf6B0L54S8XjV09fvXr6LnoaD25j3MS4jdfN20MD37jFPjC+wjhz+vPDR48ePX7y4sXL1/uuASU+r2Gwrwl5X98NvN3tu3sDr7vAf++7e/e+/x4EPHn8+MWLxy9+ePHDjz/88AMY
++IGm6tfffv3X/4KE/wcBf/7zX7//yuEn8A4WXgP2G9w//oiPH+n3NP+PhrAz/A84Agg9G+/iJwq+IvQ9hP/i54czPvvs8NGTJ3t6gLkXwK85OMAvhP4G98HG3Tt3QMGT77+/9+z7x4DPCHjMPkDBbz/8+sNvr3/+
+7deff4YU/vz/nwDM/W+//s4R8ArEvv7x1x9f/wAJcNNOnz88/vHFj9DCj5wGnhJuBt0hgAePhsC+YeDm7dtDfHx1Ddh7MM6c+fzwoUOHPss4Cvy913uvc/AJPfuFQF/ru0GK6L12jRRw97uH32H+H37/BNCfEXz2
+wk8GS3j926/g4GeYAmTw/9CB0/9l8klFv/5KBPxI6DH/DgIIPc34D485BRAXj+kF2A++f/TEAf8BwX90+x0Kbg+Zwlv8X50B/DNfHD6cfij90GeHL16+fOnEpUs9TP6cCdBbbx/ZxbUbvfQ7zgYePrj37MGzh0+4
+2efeHj9+9eLxDzT+67cffv4NhvDDz/+F8X+RgdP/E/7vv3JTz8yffmGAmbvDxD8m/TtcwCsO95MH5PvYYPD/XQJD4IdGz5kvCP7hA4f27UuHEzh25MiRE70ASvPd29vrYKGX8PeyAQncvQMfAAbIBcADMB/weMgI
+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""",
+}
+
+
+if __name__ == "__main__":
+    if "--install" in sys.argv:
+        install()
+    elif "--version" in sys.argv:
+        print(VERSION)
+    else:
+        undo_broken_update()
+        main()

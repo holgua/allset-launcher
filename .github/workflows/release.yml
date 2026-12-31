@@ -1,0 +1,36 @@
+# Versions are numbered like AllSet's: one number, one higher with every release, never starting again.
+# Every push to main that changes the launcher becomes the next alpha by itself: 12-alpha.
+# A stable version is an alpha that was used and found good. Run this by hand and name it: 12-alpha becomes 12, the same code.
+# The version stands only in the released file. In the repository it says "dev".
+name: Release
+on:
+  push:
+    branches: [main]
+    paths: [allset-launcher]
+  workflow_dispatch:
+    inputs:
+      stable:
+        description: "The alpha to make stable, such as 12-alpha. Empty: main becomes the next alpha."
+        default: ""
+concurrency: release
+permissions:
+  contents: read
+jobs:
+  test:
+    if: ${{ !inputs.stable }}
+    uses: ./.github/workflows/test.yml
+  release:
+    needs: test
+    if: ${{ !cancelled() && !github.event.repository.private && (needs.test.result == 'success' || inputs.stable) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STABLE: ${{ inputs.stable }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - run: ./release.sh "$STABLE"

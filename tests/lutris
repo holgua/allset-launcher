@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Stands in for Lutris. It opens the stand-in for Battle.net.
+echo "$*" >> "$HOME/lutris-calls"
+grep -q nothing "$HOME/mode" && exit
+export WINEPREFIX=$HOME/Games/battlenet PROTONPATH=/proton GAMEID=umu-1
+if grep -q selfupdate "$HOME/mode"; then
+    (exec -a 'C:\Program Files (x86)\Battle.net\Battle.net Launcher.exe' sleep 6)
+fi
+exec -a 'C:\Program Files (x86)\Battle.net\Battle.net.exe' python3 "$TESTS/battlenet.py"

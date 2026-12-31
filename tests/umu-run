@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Stands in for Proton. Battle.net starts WoW when it is asked to.
+echo "$* | $WINEPREFIX $PROTONPATH $GAMEID $PROTON_VERB" >> "$HOME/umu-calls"
+grep -q nowow "$HOME/mode" && exit
+if grep -q wowupdate "$HOME/mode" && [[ ! -e $HOME/wow-ready ]]; then exit; fi
+exec -a 'C:\World of Warcraft\_forever_\Wow.exe' sleep 60
