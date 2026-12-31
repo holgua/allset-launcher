@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 FILES = r"""allset-launcher|check\.py|icon\.py|install\.sh|release\.sh|README\.md|CLAUDE\.md|LICENSE|\.gitignore|\.githooks/pre-push|\.claude/settings\.json
-|\.github/workflows/(check|test|release)\.yml|tests/(battlenet\.py|drive\.py|lutris|run\.sh|umu-run)""".replace("\n", "")
+|\.github/workflows/(check|test|release)\.yml|tests/(battlenet\.py|drive\.py|flatpak|lutris|run\.sh|umu-run)""".replace("\n", "")
 AUTHOR = "Claude <noreply@anthropic.com>"
 HOSTS = {"github.com", "api.github.com", "raw.githubusercontent.com", "127.0.0.1"}
 PRIVATE = {

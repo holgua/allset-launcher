@@ -31,6 +31,7 @@ API = os.environ.get("ALLSET_LAUNCHER_API", "https://api.github.com")
 WEB = os.environ.get("ALLSET_LAUNCHER_WEB", "https://github.com")
 REACH = os.environ.get("ALLSET_LAUNCHER_REACH", "battle.net:443")
 APP_ID = "io.github.allset_launcher"
+FLATPAK = "net.lutris.Lutris"
 
 # Name, what it does, GitHub repository. "@branch" takes the source as it is, for a project without current releases.
 # No repository: there is no download yet, and the last text says so. "alpha": the user can choose between stable and alpha versions.
@@ -419,9 +420,22 @@ def environment(pid):
         return {}
 
 
+def lutris():
+    """Each Lutris on this PC: its data, its settings and its command. As a Flatpak it keeps both in a place of its own."""
+    share = os.path.dirname(DATA)
+    if shutil.which("lutris"):
+        yield os.path.join(share, "lutris"), os.path.join(CONFIG, "lutris"), ["lutris"]
+    if any(os.path.exists(f"{place}/app/{FLATPAK}") for place in ("/var/lib/flatpak", os.path.join(share, "flatpak"))):
+        own = os.path.join(HOME, ".var/app", FLATPAK)
+        yield own + "/data/lutris", own + "/config/lutris", ["flatpak", "run", "--env=LUTRIS_SKIP_INIT=1", FLATPAK]
+
+
 def lutris_battlenet():
-    """Battle.net's number in Lutris and the folder of its Windows drive, or None."""
-    data, config = os.path.join(os.path.dirname(DATA), "lutris"), os.path.join(CONFIG, "lutris")
+    """Battle.net's number in Lutris, the folder of its Windows drive and the command for Lutris, or None."""
+    return next(filter(None, (battlenet_in(*place) for place in lutris())), None)
+
+
+def battlenet_in(data, config, command):
     try:
         with sqlite3.connect(f"file:{data}/pga.db?mode=ro", uri=True, timeout=5) as database:
             games = database.execute("SELECT id, directory, configpath FROM games WHERE installed = 1 ORDER BY lastplayed DESC").fetchall()
@@ -437,7 +451,7 @@ def lutris_battlenet():
             if not re.search(r"^\s+exe:.*Battle\.net( Launcher)?\.exe", text, re.M):
                 break
             prefix = re.search(r"^\s+prefix:\s*['\"]?(.*?)['\"]?\s*$", text, re.M)
-            return number, prefix[1] if prefix else directory
+            return number, prefix[1] if prefix else directory, command
     return None
 
 
@@ -486,10 +500,12 @@ def agent_progress(prefix):
     return part if 0 < part < 1 else None
 
 
-def umu_run():
-    """The program that starts Windows programs with Proton. Lutris brings its own if the system has none."""
-    places = [os.path.join(os.path.dirname(DATA), "lutris/runtime/umu"), "/usr/share/umu", "/usr/local/share/umu", "/opt/umu"]
-    return shutil.which("umu-run") or next((p for d in places for p in (d + "/umu-run", d + "/umu_run.py") if os.path.exists(p)), None)
+def umu_run(flatpak):
+    """The program that starts Windows programs with Proton. Lutris brings its own if the system has none, which a Flatpak can't see."""
+    places = ["/usr/share/umu", "/usr/local/share/umu", "/opt/umu"]
+    places = [HOME + f"/.var/app/{flatpak}/data/lutris/runtime/umu"] if flatpak else [os.path.join(os.path.dirname(DATA), "lutris/runtime/umu"), *places]
+    found = next((p for d in places for p in (d + "/umu-run", d + "/umu_run.py") if os.path.exists(p)), None)
+    return found or "umu-run" if flatpak else shutil.which("umu-run") or found
 
 
 def spawn(command, **env):
@@ -501,13 +517,18 @@ def spawn(command, **env):
 def ask_for_wow(pid):
     """Tells the running Battle.net to start the game. It ignores that until it has signed in."""
     env, command = environment(pid), None
+    flatpak = env.get("FLATPAK_ID")
     program = os.path.join(env.get("WINEPREFIX", ""), "drive_c/Program Files (x86)/Battle.net/Battle.net.exe")
     if "PROTONPATH" in env:
         keep = {key: env[key] for key in ("WINEPREFIX", "PROTONPATH", "GAMEID", "UMU_FOLDERS_PATH") if key in env}
-        command, env = umu_run(), {**keep, "PROTON_VERB": "runinprefix"}
+        command, env = umu_run(flatpak), {**keep, "PROTON_VERB": "runinprefix"}
+        env["WINEPREFIX"] = re.sub("/pfx/?$", "", env.get("WINEPREFIX", ""))  # Proton's own name for it. umu adds that again, and spoils the folder.
     elif "WINEPREFIX" in env:
         command = env.get("WINE") or env.get("WINELOADER") or shutil.which("wine")
-    if command:
+    if flatpak:  # Windows programs only find each other within the same Flatpak
+        settings = [f"--env={key}={value}" for key, value in env.items() if key.startswith(("WINE", "PROTON", "UMU", "GAMEID", "LD_LIBRARY_PATH"))]
+        spawn(["flatpak", "run", *settings, f"--command={command or 'wine'}", flatpak, program, "--exec=launch WoWF"])
+    elif command:
         spawn([command, program, "--exec=launch WoWF"], **env)
 
 
@@ -563,7 +584,7 @@ class Start:
             if there := self.find_wow():
                 self.addons.adopt()
             if not there and not find_exe("Wow.exe"):
-                return self.say("Where is WoW Forever?", "Choose its folder “_forever_”", kind="find", buttons=["find"])
+                return self.not_found(pid)
         if find_exe("Wow.exe"):
             self.stay = True
             for addon in self.addons.all:
@@ -609,17 +630,25 @@ class Start:
             print("allset-launcher:", repr(error).replace(HOME, "~"), file=sys.stderr)  # testers post this, and the folder has their name
             self.fail("Something unexpected happened")
 
-    def fail(self, text, step=0, show=False):
-        if self.mine.run == self.run:
+    def not_found(self, battlenet):
+        """Says what is missing. WoW's folder only helps if Battle.net is there."""
+        if battlenet or lutris_battlenet():
+            return self.say("Where is WoW Forever?", "Choose its folder “_forever_”", kind="find", buttons=["find"])
+        if any(lutris()):
+            return self.fail("Battle.net isn’t in Lutris", more="Install it there first")
+        return self.fail("Lutris isn’t installed", more="Install it, and Battle.net in it")
+
+    def fail(self, text, step=0, show=False, more=""):
+        if getattr(self.mine, "run", self.run) == self.run:
             self.armed = False
-        self.say(text, "Try again, or look in Battle.net" if show else "", step, 1, "bad", (["show"] if show else []) + ["again"])
+        self.say(text, "Try again, or look in Battle.net" if show else more, step, 1, "bad", (["show"] if show else []) + ["again"])
 
     def go(self, run):
         if self.now[4] == "game":
             return None
         entry = lutris_battlenet()
         if not self.find_wow():
-            return self.say("Where is WoW Forever?", "Choose its folder “_forever_”", kind="find", buttons=["find"])
+            return self.not_found(find_exe("Battle.net.exe"))
         self.addons.recover()
         self.addons.adopt()
         if self.check:
@@ -628,8 +657,8 @@ class Start:
         pid = find_exe("Battle.net.exe")
         own = not pid  # AllSet Launcher opens it, so it may hide it too
         if own:
-            if not entry or not shutil.which("lutris"):
-                return self.fail("Battle.net isn’t in Lutris" if shutil.which("lutris") else "Lutris isn’t installed")
+            if not entry:
+                return self.not_found(pid)
             offline = False
             while not reachable():
                 offline = True
@@ -639,7 +668,7 @@ class Start:
             if offline:
                 self.back_online()
             self.windows.hide()
-            spawn(["lutris", f"lutris:rungameid/{entry[0]}"], LUTRIS_SKIP_INIT="1")
+            spawn([*entry[2], f"lutris:rungameid/{entry[0]}"], LUTRIS_SKIP_INIT="1")
         self.follow(run, entry[1] if entry else environment(pid).get("WINEPREFIX", ""), own)
 
     def back_online(self):

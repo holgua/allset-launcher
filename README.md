@@ -3,14 +3,15 @@
 Starts WoW Forever on Linux: signs in to Battle.net, updates your addons, starts the game, and closes itself.
 Made for Bazzite and Linux Mint, with Battle.net in Lutris. From the makers of the addon [AllSet](https://github.com/holgua/wow-forever-addon-allset). Not from Blizzard.
 
-**This is a test version.** On Bazzite it has run with the real Battle.net. On Linux Mint it has only been tested with stand-ins for Battle.net and WoW.
+**This is a test version.** On Bazzite it has run with the real Battle.net. On Linux Mint it has only been tested with stand-ins for Battle.net and WoW,
+and so has Lutris as a Flatpak.
 
 ## Install
 
 You need:
 
 - Bazzite, or Linux Mint 22.3 or 27
-- Lutris from the system's own packages. Lutris as a Flatpak doesn't work yet.
+- Lutris, from the system's own packages or as a Flatpak
 - Battle.net installed in Lutris, with "Keep me logged in" ticked, and WoW Forever installed in Battle.net
 
 Paste this into a terminal:
@@ -53,7 +54,7 @@ becomes stable under the same number: `12`. An installed alpha updates itself to
 The program is the one file `allset-launcher`: Python and GTK 3, which both systems bring along. A new addon is a line in `ADDONS`.
 The icon is the thumbs up of AllSet. `icon.py` cuts it to size and writes it into the program.
 
-`tests/run.sh` plays 37 situations in the real window, on Bazzite, Mint 22.3 and Mint 27, each in a container. Needs Docker and about 25 GB.
+`tests/run.sh` plays 39 situations in the real window, on Bazzite, Mint 22.3 and Mint 27, each in a container. Needs Docker and about 25 GB.
 `tests/run.sh mint27 password` plays one. The situations are in `tests/drive.py`.
 
 `check.py` stops a push that contains anything private, or anything that isn't part of AllSet Launcher. Switch it on in a new copy with

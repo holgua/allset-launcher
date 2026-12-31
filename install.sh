@@ -14,7 +14,7 @@ main() {
     fi
     python3 "$folder/allset-launcher" --version > /dev/null 2>&1 || failed # it didn't arrive complete
     python3 "$folder/allset-launcher" --install
-    command -v lutris > /dev/null || echo "Lutris is still missing. Install it with the system's package manager, then install Battle.net in it."
+    command -v lutris > /dev/null || flatpak info net.lutris.Lutris > /dev/null 2>&1 || echo "Lutris is still missing. Install it, then install Battle.net in it."
 }
 
 failed() {

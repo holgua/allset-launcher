@@ -129,14 +129,21 @@ def serve(port=0):
 
 # ---------- The PC ----------
 
-def prepare(mode="", addons=("Questie", "Pawn"), **settings):
+def prepare(mode="", addons=("Questie", "Pawn"), flatpak=False, **settings):
     """A home folder with Lutris, Battle.net and WoW in it, and addons that were chosen but not downloaded yet."""
     (HOME / "mode").write_text(mode)
     ADDONS.mkdir(parents=True)
     (WOW / "Wow.exe").touch()
     (WOW.parent / ".build.info").write_text("Branch!STRING:0|Version!STRING:0|Product!STRING:0\neu|1.60.1.65000|wow_forever|\neu|12.0.7.65000|wow|\n")
+    (PREFIX / "pfx").symlink_to(".")  # as umu makes it
     data, config = HOME / ".local/share/lutris", HOME / ".config/lutris/games"
-    data.mkdir(parents=True)
+    if flatpak:
+        data, config = HOME / ".var/app/net.lutris.Lutris/data/lutris", HOME / ".var/app/net.lutris.Lutris/data/lutris/games"
+        (HOME / ".config").mkdir()
+        (HOME / ".local/share/flatpak/app/net.lutris.Lutris").mkdir(parents=True)
+        (data / "runtime/umu").mkdir(parents=True)
+        shutil.copy(TESTS / "umu-run", data / "runtime/umu/umu-run")
+    data.mkdir(parents=True, exist_ok=True)
     config.mkdir(parents=True)
     with sqlite3.connect(data / "pga.db") as database:
         database.execute("CREATE TABLE games (id INTEGER, slug TEXT, directory TEXT, configpath TEXT, installed INTEGER, lastplayed INTEGER)")
@@ -260,9 +267,17 @@ def start(w):
     w.click("Start WoW now")
     assert w.head() == "Starting WoW" and time.time() < w.app.calm, "a double click hits what comes next"
     yield w.wow
-    assert "Battle.net.exe --exec=launch WoWF | " in w.calls("umu")[0] and w.calls("umu")[0].endswith("/proton umu-1 runinprefix"), w.calls("umu")
+    assert "Battle.net.exe --exec=launch WoWF | " in w.calls("umu")[0] and w.calls("umu")[0].endswith("/battlenet /proton umu-1 runinprefix"), w.calls("umu")
     yield "closed"
     assert not w.flashed, "the checkbox flashed after the click"
+
+
+def flatpak(w):
+    """Lutris is there as a Flatpak only. WoW has to be started in it too, because Battle.net can't be reached from outside."""
+    yield from start(w)
+    battlenet, wow = w.calls("flatpak")
+    assert battlenet == "run --env=LUTRIS_SKIP_INIT=1 net.lutris.Lutris lutris:rungameid/7", battlenet
+    assert "/.var/app/net.lutris.Lutris/data/lutris/runtime/umu/umu-run net.lutris.Lutris /" in wow, wow
 
 
 def mouse(w):
@@ -476,6 +491,14 @@ def find_wow(w):
 
 def not_in_lutris(w):
     yield lambda: w.head() == "Battle.net isn’t in Lutris"
+    assert w.text() == "Install it there first" and w.buttons() == ["Try again"]
+
+
+def no_lutris(w):
+    """It doesn't ask for WoW's folder, which wouldn't help."""
+    yield lambda: w.head() == "Lutris isn’t installed"
+    assert w.text() == "Install it, and Battle.net in it" and w.buttons() == ["Try again"]
+    yield "picture"
 
 
 def running(w):
@@ -687,8 +710,13 @@ def install_script(name):
     GitHub.own = {tag: PROGRAM.read_text().replace('\nVERSION = "dev"', f'\nVERSION = "{tag}"', 1).encode() for tag in ("9", "11-alpha")}
     code, version, said = run()
     assert (code, version) == (0, "11-alpha") and ("Lutris is still missing" in said) != bool(shutil.which("lutris")), said
+    (HOME / "bin").mkdir()
+    shutil.copy(TESTS / "flatpak", HOME / "bin")
+    (HOME / ".local/share/flatpak/app/net.lutris.Lutris").mkdir(parents=True)
+    env["PATH"] = f"{HOME}/bin:{env['PATH']}"
     GitHub.stable = True
-    assert run()[:2] == (0, "9")
+    code, version, said = run()
+    assert (code, version) == (0, "9") and "Lutris is still missing" not in said, said
     assert run("alpha")[:2] == (0, "11-alpha")
     GitHub.own = {"9": GitHub.own["9"][:90000]}
     for words in ((), ("alpha",)):
@@ -700,7 +728,8 @@ def install_script(name):
 
 AUTO = {"auto": True}
 SITUATIONS = {  # the function, Battle.net's mode, settings
-    "start": (start, "", {}), "right_away": (right_away, "", AUTO), "tick": (tick, "", {}), "choosing_waits": (choosing_waits, "", AUTO), "resume": (resume, "", AUTO),
+    "start": (start, "", {}), "flatpak": (flatpak, "", {"flatpak": True}), "no_lutris": (no_lutris, "", {}),
+    "right_away": (right_away, "", AUTO), "tick": (tick, "", {}), "choosing_waits": (choosing_waits, "", AUTO), "resume": (resume, "", AUTO),
     "failed_update": (failed_update, "", AUTO), "gone": (gone, "", AUTO), "elsewhere": (elsewhere, "", {}), "foreign_folder": (foreign_folder, "", {}),
     "slow_addons": (slow_addons, "", AUTO), "password": (password, "password", {}),
     "hidden": (hidden, "", {}), "wow_update": (wow_update, "wowupdate", AUTO), "self_update": (self_update, "selfupdate", {}), "closed": (closed, "closes", {}),
@@ -734,7 +763,7 @@ def main(name):
     elif name == "offline":
         server.shutdown()
         server.server_close()
-    elif name == "find_wow":
+    elif name in ("find_wow", "no_lutris"):
         shutil.rmtree(WOW)
     elif name == "not_in_lutris":
         (HOME / ".local/share/lutris/pga.db").unlink()
@@ -764,6 +793,8 @@ def main(name):
     elif name == "own_copy":
         (ADDONS / "Pawn/.git").mkdir(parents=True)
     module = load(address)
+    if name == "no_lutris":
+        module.lutris = lambda: iter(())  # Bazzite has a real one
 
     import gi
     gi.require_version("Gtk", "3.0")

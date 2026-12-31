@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Stands in for Flatpak, with Lutris in it.
+app=net.lutris.Lutris
+if [[ $1 == info ]]; then [[ $2 == "$app" && -d $HOME/.local/share/flatpak/app/$app ]]; exit; fi
+echo "$*" >> "$HOME/flatpak-calls"
+command=lutris
+for word in "${@:2}"; do
+    shift
+    case $word in
+        --env=*) export "${word#--env=}" ;;
+        --command=*) command=${word#--command=} ;;
+        "$app") break ;;
+        *) exit 1 ;;
+    esac
+done
+export FLATPAK_ID=$app
+exec "$([[ $command == lutris ]] && echo "$TESTS/lutris" || echo "$command")" "${@:2}"
