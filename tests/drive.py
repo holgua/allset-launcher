@@ -44,6 +44,8 @@ class GitHub(http.server.BaseHTTPRequestHandler):
     broken = set()  # parts of addresses that fail
     status = 503
     slow = 0.0
+    foreign = False  # Pawn's download brings another addon along
+    elsewhere = ""  # answers that lead away from GitHub
     own = {}  # AllSet Launcher's own versions
     stable = True  # there is a stable one
     interface = 16001
@@ -69,7 +71,7 @@ class GitHub(http.server.BaseHTTPRequestHandler):
 
         def release(name, version, *files, prerelease=False, day="01"):
             return {"draft": False, "published_at": f"2026-12-{day}T10:00:00Z", "prerelease": prerelease, "tag_name": version,
-                    "assets": [{"name": file, "browser_download_url": f"{base}/file/{name}/{file}"} for file in files]}
+                    "assets": [{"name": file, "browser_download_url": f"{self.elsewhere or base}/file/{name}/{file}"} for file in files]}
         answers = {
             "/repos/Questie/Questie/releases": [release("Questie", "v12.22.1", "Questie-v12.22.1.zip", "release.json")],
             "/repos/VgerMods/Pawn/releases": [release("Pawn", "Pawn-2.14.12", "Pawn-2.14.12-mainline.zip", "Pawn-2.14.12-forever.zip")],
@@ -88,7 +90,7 @@ class GitHub(http.server.BaseHTTPRequestHandler):
             "/file/Questie/release.json": {"releases": [{"filename": "Questie-v12.22.1.zip", "nolib": False, "metadata": [{"flavor": "forever", "interface": 16001}]}]},
         }
         zips = {"/file/Questie/Questie-v12.22.1.zip": addon_zip({"Questie": toc, "QuestieDB": toc}),
-                "/file/Pawn/Pawn-2.14.12-forever.zip": addon_zip({"Pawn": toc}),
+                "/file/Pawn/Pawn-2.14.12-forever.zip": addon_zip({"Pawn": toc, **({"Auctionator": toc} if self.foreign else {})}),
                 "/file/UpgradeScout/UpgradeScout-2.12.0-forever.zip": addon_zip({"UpgradeScout": toc}),
                 "/file/Mailwright/Mailwright-0.2.19-forever.zip": addon_zip({"Mailwright": toc}),
                 **{f"/file/AllSet/AllSet-{version}.zip": addon_zip({"AllSet": f"{toc}## Version: {version}\n"}) for version in ("402", "406-alpha", "407")},
@@ -354,6 +356,19 @@ def gone(w):
     """An addon that its author took down doesn't keep WoW from starting."""
     yield w.wow
     assert next(a for a in w.app.addons.all if a.name == "Pawn").state == "soft"
+
+
+def elsewhere(w):
+    """Downloads come only from GitHub, whatever an answer says."""
+    yield lambda: w.head() == "2 addons aren’t updated"
+    assert w.text().startswith("GitHub sent something unexpected.") and not list(ADDONS.iterdir()), w.text()
+
+
+def foreign_folder(w):
+    """A download that brings the folder of another addon doesn't replace it."""
+    yield lambda: w.head() == "Ready"
+    assert (ADDONS / "Auctionator/mine").exists() and not (ADDONS / "Pawn").exists() and w.addon("Pawn") == "Not updated", w.addon("Pawn")
+    assert (ADDONS / "Questie").exists() and not list((WOW / "Interface").glob(".allset-launcher-*"))
 
 
 def slow_addons(w):
@@ -685,7 +700,8 @@ def install_script(name):
 AUTO = {"auto": True}
 SITUATIONS = {  # the function, Battle.net's mode, settings
     "start": (start, "", {}), "right_away": (right_away, "", AUTO), "tick": (tick, "", {}), "choosing_waits": (choosing_waits, "", AUTO), "resume": (resume, "", AUTO),
-    "failed_update": (failed_update, "", AUTO), "gone": (gone, "", AUTO), "slow_addons": (slow_addons, "", AUTO), "password": (password, "password", {}),
+    "failed_update": (failed_update, "", AUTO), "gone": (gone, "", AUTO), "elsewhere": (elsewhere, "", {}), "foreign_folder": (foreign_folder, "", {}),
+    "slow_addons": (slow_addons, "", AUTO), "password": (password, "password", {}),
     "hidden": (hidden, "", {}), "wow_update": (wow_update, "wowupdate", AUTO), "self_update": (self_update, "selfupdate", {}), "closed": (closed, "closes", {}),
     "not_opening": (not_opening, "nothing", {}), "hangs": (hangs, "hangs", {}), "no_wow": (no_wow, "nowow", AUTO), "offline": (offline, "", AUTO),
     "find_wow": (find_wow, "", {}), "not_in_lutris": (not_in_lutris, "", {}), "running": (running, "", {}), "wow_quits": (wow_quits, "", AUTO),
@@ -706,6 +722,12 @@ def main(name):
     address = f"http://127.0.0.1:{server.server_port}"
     if name in ("failed_update", "gone"):
         GitHub.broken, GitHub.status = {"Pawn"}, 503 if name == "failed_update" else 404
+    elif name == "elsewhere":
+        GitHub.elsewhere = address.replace("127.0.0.1", "localhost")
+    elif name == "foreign_folder":
+        GitHub.foreign = True
+        (ADDONS / "Auctionator").mkdir()
+        (ADDONS / "Auctionator/mine").touch()
     elif name == "slow_addons":
         GitHub.slow = 0.6
     elif name == "offline":
@@ -811,4 +833,6 @@ def main(name):
 
 
 if __name__ == "__main__":
+    if not os.path.exists("/.dockerenv"):
+        sys.exit("Only for a container, because it could close a real Battle.net. Use tests/run.sh.")
     main(sys.argv[1])

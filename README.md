@@ -24,7 +24,7 @@ If you already have addons from the launcher's list, such as Questie or Details!
 game stay. Unticking an addon under "Choose addons…" deletes it.
 
 **Something doesn't work?** Open an [issue](https://github.com/holgua/allset-launcher/issues) with a screenshot, and with what the terminal prints after
-`python3 ~/.local/share/allset-launcher/allset-launcher`.
+`python3 ~/.local/share/allset-launcher/allset-launcher`. Issues are public, so take out your user name if it shows up in there.
 
 **Uninstall:** delete `~/.local/share/allset-launcher`, `~/.local/share/applications/allset-launcher.desktop`, `~/.config/allset-launcher.json`,
 `~/.local/share/icons/hicolor/*/apps/allset-launcher.png` and the icon on the desktop. The addons stay.
@@ -39,6 +39,8 @@ game stay. Unticking an addon under "Choose addons…" deletes it.
 - Addons come straight from their makers on GitHub. Auctionator has no free download there, so it is only listed.
   aux-forever follows once its version 0.10.2 is out.
 - AllSet comes as "Stable" or "Alpha". Alpha is the newest version of all, so also a stable one if that is newer.
+- It sends nothing about you or your PC anywhere, and never sees your password: you enter that in Battle.net's own window. It asks only GitHub for new versions,
+  and checks whether Battle.net can be reached.
 - If a new version of the launcher crashes, the next start goes back to the one before.
 
 ## Versions
@@ -51,7 +53,7 @@ becomes stable under the same number: `12`. An installed alpha updates itself to
 The program is the one file `allset-launcher`: Python and GTK 3, which both systems bring along. A new addon is a line in `ADDONS`.
 The icon is the thumbs up of AllSet. `icon.py` cuts it to size and writes it into the program.
 
-`tests/run.sh` plays 35 situations in the real window, on Bazzite, Mint 22.3 and Mint 27, each in a container. Needs Docker and about 25 GB.
+`tests/run.sh` plays 37 situations in the real window, on Bazzite, Mint 22.3 and Mint 27, each in a container. Needs Docker and about 25 GB.
 `tests/run.sh mint27 password` plays one. The situations are in `tests/drive.py`.
 
 Releases make themselves: merging a change to `allset-launcher` publishes the next alpha once the tests pass. To make one stable, run the workflow "Release" with its name.
