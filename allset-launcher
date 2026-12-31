@@ -110,6 +110,8 @@ def fetch(url, progress=None):
         raise ValueError("not an address at GitHub")
     request = urllib.request.Request(url, headers={"User-Agent": "allset-launcher"})
     with urllib.request.urlopen(request, timeout=20) as answer:
+        if url.startswith("https:") and not answer.url.startswith("https:"):
+            raise ValueError("led to an address without encryption")
         size, data = int(answer.headers.get("Content-Length") or 0), bytearray()
         while block := answer.read(65536):
             data += block
