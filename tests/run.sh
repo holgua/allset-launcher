@@ -34,6 +34,8 @@ for system in "${systems[@]}"; do
         docker build -q ${BUILD_OPTIONS:-} -t "allset-launcher-$system" - > /dev/null <<< "FROM $image
             RUN apt-get update; apt-get install -y --no-install-recommends xvfb xfwm4"
         image=allset-launcher-$system
+    elif ! docker image inspect "$image" > /dev/null 2>&1; then # first, because every situation has a time limit
+        docker pull -q "$image" > /dev/null
     fi
     mkdir -p "$out/$system"
     chmod 777 "$out/$system"
